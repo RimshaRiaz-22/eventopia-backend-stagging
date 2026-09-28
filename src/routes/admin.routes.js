@@ -62,6 +62,7 @@ router.use(requireAuth);
 
 // King's Account pending approval event review
 router.get("/kings-account/events/pending-approval", requireRole("kings_account", "founder", "admin"), listPendingApprovalEvents);
+router.get("/kings-account/events/:eventId", requireRole("kings_account", "founder", "admin"), getEvent);
 router.get("/kings-account/refunds", requireRole("kings_account", "founder", "admin"), listRefundRequests);
 router.post("/kings-account/refunds/:id/approve", requireRole("kings_account", "founder", "admin"), approveRefundRequest);
 router.post("/kings-account/refunds/:id/reject", requireRole("kings_account", "founder", "admin"), rejectRefundRequest);

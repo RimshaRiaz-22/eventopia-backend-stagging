@@ -1112,6 +1112,36 @@ async function getEvent(req, res) {
       [eventId]
     );
 
+    // Get ticket types with availability (same shape as promoter event detail)
+    const ticketTypesResult = await pool.query(
+      `SELECT
+        id, name, description, currency, price_amount as "priceAmount",
+        booking_fee_amount as "bookingFeeAmount",
+        (price_amount + booking_fee_amount) as "totalAmount",
+        capacity_total as "capacityTotal",
+        qty_sold as "capacitySold",
+        per_order_limit as "perOrderLimit",
+        visibility,
+        status
+       FROM ticket_types
+       WHERE event_id = $1
+       ORDER BY sort_order, name`,
+      [eventId]
+    );
+
+    const ticketTypes = ticketTypesResult.rows.map((tt) => {
+      const capacityTotal = tt.capacityTotal;
+      const capacitySold = tt.capacitySold || 0;
+      const capacityRemaining = capacityTotal ? capacityTotal - capacitySold : null;
+
+      return {
+        ...tt,
+        totalAmount: parseInt(tt.totalAmount, 10),
+        capacitySold,
+        capacityRemaining,
+      };
+    });
+
     return ok(res, req, {
       event: {
         ...event,
@@ -1122,7 +1152,8 @@ async function getEvent(req, res) {
         },
         categories: categoryResult.rows,
         tags: tagsResult.rows,
-        vouchers: vouchersResult.rows
+        vouchers: vouchersResult.rows,
+        ticketTypes
       }
     });
   } catch (err) {

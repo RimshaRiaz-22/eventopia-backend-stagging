@@ -726,23 +726,33 @@ async function cancelEvent(req, res) {
       return fail(res, req, 409, "DUPLICATE_REQUEST", "Cancellation request already submitted and pending admin review");
     }
 
+    // Events that were never published (draft / pending_approval) have never
+    // been visible to buyers, so they can be cancelled immediately without
+    // going through admin review.
+    const neverPublished = result.rows[0].status === 'draft' || result.rows[0].status === 'pending_approval';
+
+    const nextStatus = neverPublished ? 'cancelled' : 'cancellation_requested';
+
     await client.query(
       `UPDATE events
-       SET status = 'cancellation_requested',
-           cancel_reason = $1,
+       SET status = $1::event_status_enum,
+           cancel_reason = $2,
+           cancelled_at = CASE WHEN $1::event_status_enum = 'cancelled' THEN NOW() ELSE cancelled_at END,
            updated_at = NOW()
-       WHERE id = $2`,
-      [reason || null, eventId]
+       WHERE id = $3`,
+      [nextStatus, reason || null, eventId]
     );
 
     await client.query("COMMIT");
-    await logEventChange(req, 'cancellation_requested', eventId, { cancelReason: reason });
+    await logEventChange(req, neverPublished ? 'cancelled' : 'cancellation_requested', eventId, { cancelReason: reason });
 
-    return ok(res, req, {
-      id: parseInt(eventId, 10),
-      status: 'cancellation_requested',
-      message: 'Cancellation request submitted. Awaiting admin approval.'
-    });
+    return ok(res, req, neverPublished
+      ? { id: parseInt(eventId, 10), status: 'cancelled', message: 'Event cancelled.' }
+      : {
+          id: parseInt(eventId, 10),
+          status: 'cancellation_requested',
+          message: 'Cancellation request submitted. Awaiting admin approval.'
+        });
   } catch (err) {
     await client.query("ROLLBACK");
     return fail(res, req, 500, "INTERNAL_ERROR", err.message);
