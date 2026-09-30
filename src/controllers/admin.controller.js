@@ -12,6 +12,7 @@ const PlatformLedgerService = require("../services/platformLedger.service");
 const TerritoryLicenceInventoryService = require("../services/territoryLicenceInventory.service");
 const { ensurePromoterCreditWallet } = require("../services/promoterCreditWallet.service");
 const { ensureEscrowLiabilityForEvent } = require("../services/escrowLiability.service");
+const { getEscrowColumns, adjustEscrowPence } = require("../services/escrowAccount.util");
 const {
   getReferralPoolAdminView,
   approveReferralPayout,
@@ -741,6 +742,43 @@ async function listRefundRequests(req, res) {
 }
 
 /**
+ * Turn a ring-fenced refund into a real escrow deduction once the King approves it:
+ * escrow balance and pending liabilities go down, the event liability records the refund,
+ * and the tickets on the order item are marked REFUNDED.
+ * Paying the money back to the buyer through the payment provider is not done here.
+ */
+async function applyApprovedRefundToEscrow(client, refundCase) {
+  const amountPence = Number(refundCase.amount || 0);
+  const eventResult = await client.query(
+    `SELECT territory_id FROM events WHERE id = $1 LIMIT 1`,
+    [refundCase.event_id]
+  );
+  const territoryId = eventResult.rows[0]?.territory_id || 1;
+
+  const escrowCols = await getEscrowColumns(client);
+  await adjustEscrowPence(client, territoryId, escrowCols, {
+    balanceDeltaPence: -amountPence,
+    pendingDeltaPence: -amountPence,
+  });
+
+  await client.query(
+    `UPDATE escrow_liabilities
+     SET refund_deductions = refund_deductions + ($1::numeric / 100.0),
+         status = CASE WHEN status = 'HOLDING' THEN 'PARTIAL_REFUND' ELSE status END,
+         updated_at = NOW()
+     WHERE event_id = $2`,
+    [amountPence, refundCase.event_id]
+  );
+
+  await client.query(
+    `UPDATE tickets
+     SET status = 'REFUNDED'
+     WHERE order_item_id = (SELECT order_item_id FROM refund_cases WHERE id = $1)`,
+    [refundCase.id]
+  );
+}
+
+/**
  * Approve buyer refund request (King's Account/Admin)
  * POST /admin/kings-account/refunds/:id/approve
  */
@@ -792,6 +830,8 @@ async function approveRefundRequest(req, res) {
         "Refund case cannot be approved because escrow is not ring-fenced"
       );
     }
+
+    await applyApprovedRefundToEscrow(client, refundCase);
 
     await client.query(
       `UPDATE refund_cases
@@ -872,7 +912,8 @@ async function rejectRefundRequest(req, res) {
     }
 
     const refundCase = caseResult.rows[0];
-    if (!["submitted", "under_review", "approved"].includes(refundCase.status)) {
+    // An approved case has already been deducted from escrow, so it can no longer be rejected.
+    if (!["submitted", "under_review"].includes(refundCase.status)) {
       await client.query("ROLLBACK");
       return fail(
         res,
@@ -885,53 +926,15 @@ async function rejectRefundRequest(req, res) {
 
     // Release ring-fenced escrow (if previously reserved).
     if (refundCase.escrow_ring_fenced) {
-      const escrowColumnsResult = await client.query(
-        `SELECT column_name
-         FROM information_schema.columns
-         WHERE table_schema = 'public' AND table_name = 'escrow_accounts'`
-      );
-      const escrowColumns = new Set(escrowColumnsResult.rows.map((r) => r.column_name));
-      const hasAccountType = escrowColumns.has("account_type");
-      const hasBalance = escrowColumns.has("balance");
-      const hasCurrentBalance = escrowColumns.has("current_balance");
-      const hasPendingLiabilities = escrowColumns.has("pending_liabilities");
-
       const territoryResult = await client.query(
         `SELECT territory_id FROM events WHERE id = $1 LIMIT 1`,
         [refundCase.event_id]
       );
       const territoryId = territoryResult.rows[0]?.territory_id || 1;
-
-      if (hasPendingLiabilities) {
-        if (hasBalance) {
-          await client.query(
-            `UPDATE escrow_accounts
-             SET pending_liabilities = GREATEST(COALESCE(pending_liabilities, 0) - $1, 0),
-                 updated_at = NOW()
-             WHERE territory_id = $2`,
-            [refundCase.amount, territoryId]
-          );
-        } else if (hasCurrentBalance) {
-          const amountInCurrency = Number(refundCase.amount || 0) / 100;
-          if (hasAccountType) {
-            await client.query(
-              `UPDATE escrow_accounts
-               SET pending_liabilities = GREATEST(COALESCE(pending_liabilities, 0) - $1, 0),
-                   updated_at = NOW()
-               WHERE territory_id = $2 AND account_type = 'escrow'`,
-              [amountInCurrency, territoryId]
-            );
-          } else {
-            await client.query(
-              `UPDATE escrow_accounts
-               SET pending_liabilities = GREATEST(COALESCE(pending_liabilities, 0) - $1, 0),
-                   updated_at = NOW()
-               WHERE territory_id = $2`,
-              [amountInCurrency, territoryId]
-            );
-          }
-        }
-      }
+      const escrowCols = await getEscrowColumns(client);
+      await adjustEscrowPence(client, territoryId, escrowCols, {
+        pendingDeltaPence: -Number(refundCase.amount || 0),
+      });
 
       await client.query(
         `INSERT INTO ledger_entries (
