@@ -10,6 +10,7 @@ const CharityLedgerService = require("../services/charityLedger.service");
 const CharityNotificationService = require("../services/charityNotification.service");
 const PlatformLedgerService = require("../services/platformLedger.service");
 const TerritoryLicenceInventoryService = require("../services/territoryLicenceInventory.service");
+const { TERRITORY_STATUS } = require("../config/territory.config");
 const { ensurePromoterCreditWallet } = require("../services/promoterCreditWallet.service");
 const { ensureEscrowLiabilityForEvent } = require("../services/escrowLiability.service");
 const { getEscrowColumns, adjustEscrowPence } = require("../services/escrowAccount.util");
@@ -1983,6 +1984,21 @@ async function updateTerritory(req, res) {
       return res.status(400).json({ error: true, message: "Invalid territory ID.", data: null });
     }
     const { max_slots, status, available_from } = req.body || {};
+
+    if (max_slots !== undefined && (!Number.isInteger(Number(max_slots)) || Number(max_slots) <= 0)) {
+      return res.status(400).json({ error: true, message: "max_slots must be a positive whole number.", data: null });
+    }
+    if (status !== undefined && !Object.values(TERRITORY_STATUS).includes(status)) {
+      return res.status(400).json({
+        error: true,
+        message: `status must be one of: ${Object.values(TERRITORY_STATUS).join(", ")}.`,
+        data: null,
+      });
+    }
+    if (available_from && Number.isNaN(new Date(available_from).getTime())) {
+      return res.status(400).json({ error: true, message: "available_from must be a valid date.", data: null });
+    }
+
     const updates = [];
     const params = [];
     let n = 1;
@@ -2008,6 +2024,9 @@ async function updateTerritory(req, res) {
       params
     );
     const row = await pool.query("SELECT * FROM territory_licence_inventory WHERE id = $1", [id]);
+    if (row.rowCount === 0) {
+      return res.status(404).json({ error: true, message: "Territory not found.", data: null });
+    }
     return res.json({
       error: false,
       message: "Territory updated.",

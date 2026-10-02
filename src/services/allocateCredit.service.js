@@ -11,17 +11,8 @@ const {
   REFERRAL_PER_TICKET_PENCE,
 } = require("./promoterReferral.service");
 
-// Per-ticket credit split in pence by tier. The Guru role no longer exists, so the share that used to be
-// credited to a Guru (`retained`) is kept by Eventopia. It is not credited to any role, except that an
-// active promoter referral is paid out of it (see below).
-const TIER_CREDIT_SPLITS_PENCE = {
-  1: { promoter: 50, retained: 30 },
-  2: { promoter: 65, retained: 40 },
-  3: { promoter: 95, retained: 55 },
-  4: { promoter: 130, retained: 75 },
-  5: { promoter: 180, retained: 100 },
-  6: { promoter: 250, retained: 140 },
-};
+// Per-ticket credit split in pence by tier (see config/credit.config.js, shared with the Credit Engine tab).
+const { TIER_CREDIT_SPLITS_PENCE } = require("../config/credit.config");
 
 /**
  * Allocate projected credit to the promoter (and referrer, if any) for a ticket purchase.
@@ -48,8 +39,10 @@ async function allocateCredit(
   const splits = TIER_CREDIT_SPLITS_PENCE[tier_label];
   if (!splits) throw new Error("allocateCredit: invalid tier_label " + tier_label);
 
-  const client = options.client || null;
-  const db = client || pool;
+  // A caller-supplied client means the caller owns the transaction. Otherwise open our own so the
+  // credit_ledger, credit_wallets and ledger_entries writes commit or roll back together.
+  const callerClient = options.client || null;
+  const ownsTransaction = !callerClient;
 
   const entries = [
     {
@@ -75,9 +68,10 @@ async function allocateCredit(
     }
   }
 
-  if (client) await client.query("BEGIN");
-
+  const db = callerClient || (await pool.connect());
   try {
+    if (ownsTransaction) await db.query("BEGIN");
+
     for (const e of entries) {
       await db.query(
         `INSERT INTO credit_ledger (user_id, role, event_id, entry_type, amount, metadata_json)
@@ -111,19 +105,21 @@ async function allocateCredit(
           reference_type: order_id ? "ORDER" : "EVENT",
           status: "POSTED",
         },
-        { client }
+        { client: db }
       );
     }
 
-    if (client) await client.query("COMMIT");
+    if (ownsTransaction) await db.query("COMMIT");
 
     // Increment referral ticket tracker and evaluate payout trigger.
     if (activeReferral) {
       await applyReferralTicketProgress(activeReferral.id, quantity);
     }
   } catch (err) {
-    if (client) await client.query("ROLLBACK");
+    if (ownsTransaction) await db.query("ROLLBACK");
     throw err;
+  } finally {
+    if (ownsTransaction) db.release();
   }
 }
 

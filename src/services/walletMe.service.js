@@ -152,7 +152,7 @@ async function getWalletMeForUser(userId, userRoles) {
     const ticketsSettled = await countSettledTicketsForPromoter(userId);
     const unlocked = ticketsSettled >= UNLOCK_THRESHOLD || meta.pcwStatus === "UNLOCKED";
     base.wallet_id = meta.walletId || base.wallet_id;
-    base.territory_id = meta.territoryId != null ? String(meta.territory_id) : null;
+    base.territory_id = meta.territoryId != null ? String(meta.territoryId) : null;
     base.service_fee.rate = meta.serviceFeeRate;
     base.balances.net_withdrawable = unlocked ? Number((confirmedGbp * 0.5).toFixed(2)) : 0;
     if (!unlocked) {

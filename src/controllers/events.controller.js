@@ -96,9 +96,31 @@ async function createEvent(req, res) {
       tagNames,
     } = req.body;
 
-    // Validation
-    if (!title && !description && !city && !startAt && !endAt) {
-      return fail(res, req, 400, "VALIDATION_FAILED", "At least one field is required");
+    // Validation: the fields the Add Event form marks as required
+    const missing = [];
+    if (!title || !String(title).trim()) missing.push("title");
+    if (!startAt) missing.push("startAt");
+    if (!endAt) missing.push("endAt");
+    if (!city || !String(city).trim()) missing.push("city");
+    if (missing.length > 0) {
+      return fail(res, req, 400, "VALIDATION_FAILED", `Required: ${missing.join(", ")}`);
+    }
+    if (!["in_person", "online_live", "virtual_on_demand", "hybrid"].includes(format)) {
+      return fail(res, req, 400, "VALIDATION_FAILED", "format must be in_person, online_live, virtual_on_demand or hybrid");
+    }
+    if (!["ticketed", "guest_list", "mixed"].includes(accessMode)) {
+      return fail(res, req, 400, "VALIDATION_FAILED", "accessMode must be ticketed, guest_list or mixed");
+    }
+    if (!["public", "private_link"].includes(visibilityMode)) {
+      return fail(res, req, 400, "VALIDATION_FAILED", "visibilityMode must be public or private_link");
+    }
+    const startDate = new Date(startAt);
+    const endDate = new Date(endAt);
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) {
+      return fail(res, req, 400, "VALIDATION_FAILED", "startAt and endAt must be valid dates");
+    }
+    if (endDate < startDate) {
+      return fail(res, req, 400, "VALIDATION_FAILED", "endAt cannot be before startAt");
     }
 
     await client.query("BEGIN");

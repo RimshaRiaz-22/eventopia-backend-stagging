@@ -1,5 +1,6 @@
 const pool = require("../db");
 const { resolveTier, TIERS } = require("../services/tierResolver.service");
+const { TIER_CREDIT_SPLITS_PENCE } = require("../config/credit.config");
 
 // Day 8 baseline split constants mapped by tier label.
 // The Guru role no longer exists: its share is retained by Eventopia (added to the eventopia figure in formatTierRow).
@@ -67,7 +68,8 @@ function formatTierRow(t) {
     noda_fee: split.noda_fee,
     distributable_pool: split.distributable_pool,
     splits: {
-      promoter: split.promoter,
+      // what the promoter is actually credited per ticket (same table allocateCredit pays from)
+      promoter: toMoneyString((TIER_CREDIT_SPLITS_PENCE[t.tier_number] || TIER_CREDIT_SPLITS_PENCE[1]).promoter / 100),
       eventopia: toMoneyString(Number(split.eventopia) + Number(split.guru)),
       reinvestment: split.reinvestment,
     },
@@ -143,6 +145,8 @@ async function getCreditTier(req, res) {
         });
       }
 
+      const band = TIERS.find((t) => t.tier_label === resolved.tier_label);
+
       // Prefer booking fee configured in ticket_types for this territory/price, fallback to resolver.
       const exactFee = await pool.query(
         `SELECT tt.booking_fee_amount
@@ -164,8 +168,9 @@ async function getCreditTier(req, res) {
         territory_name: territory.name,
         matched_tier: formatTierRow({
           tier_number: resolved.tier_label,
-          min: normalized,
-          max: normalized,
+          // show the tier's price band, not the single price that was searched
+          min: band.min,
+          max: Number.isFinite(band.max) ? band.max : null,
           booking_fee: bookingFee,
         }),
         referral_mode_active: referralModeActive,
