@@ -4,6 +4,7 @@ const { UNLOCK_THRESHOLD } = require("./promoterCreditWallet.service");
 const { countSettledTicketsForPromoter } = require("./settledTicket.service");
 
 const WALLET_ROLES = ["promoter"];
+const WITHDRAWABLE_PERCENT = 50; // share of confirmed credit a promoter can withdraw once unlocked
 
 function penceToGbp(pence) {
   const n = Number(pence);
@@ -154,7 +155,7 @@ async function getWalletMeForUser(userId, userRoles) {
     base.wallet_id = meta.walletId || base.wallet_id;
     base.territory_id = meta.territoryId != null ? String(meta.territoryId) : null;
     base.service_fee.rate = meta.serviceFeeRate;
-    base.balances.net_withdrawable = unlocked ? Number((confirmedGbp * 0.5).toFixed(2)) : 0;
+    base.balances.net_withdrawable = unlocked ? Number(((confirmedGbp * WITHDRAWABLE_PERCENT) / 100).toFixed(2)) : 0;
     if (!unlocked) {
       const remaining = Math.max(0, UNLOCK_THRESHOLD - ticketsSettled);
       const progress = Number(Math.min(100, (ticketsSettled / UNLOCK_THRESHOLD) * 100).toFixed(1));
@@ -179,9 +180,9 @@ async function getWalletMeForUser(userId, userRoles) {
         unlock_date: meta.unlockDate ? new Date(meta.unlockDate).toISOString() : null,
       };
       base.withdrawal_eligibility = {
-        eligible_percent: 50,
+        eligible_percent: WITHDRAWABLE_PERCENT,
         withdrawable_amount: base.balances.net_withdrawable,
-        reason: "50% of confirmed credit withdrawable monthly",
+        reason: `${WITHDRAWABLE_PERCENT}% of confirmed credit withdrawable monthly`,
       };
     }
     return { ok: true, body: base };

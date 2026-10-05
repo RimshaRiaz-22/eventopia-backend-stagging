@@ -4,6 +4,7 @@ const { issueRewardsForEvent } = require('./reward.service');
 const { sendRewardNotificationEmails, sendVoucherExpiryReminderEmail } = require('./email.service');
 const { startJob, markJobSuccess, markJobFailed } = require('./jobMonitoring.service');
 const { expireActivePromoterReferrals } = require("./promoterReferral.service");
+const { COMPLETABLE_STATUSES, completeEventInTransaction, issueRewardsAfterCompletion } = require("./eventCompletion.service");
 
 /**
  * Runs every hour to mark events as completed when they end
@@ -16,41 +17,31 @@ async function completePastEvents() {
 
     const result = await client.query(
       `SELECT id FROM events
-       WHERE status IN ('published', 'unpublished')
+       WHERE status::text = ANY($1::text[])
        AND completion_status = 'pending'
-       AND end_at < NOW()`
+       AND end_at < NOW()`,
+      [COMPLETABLE_STATUSES]
     );
 
-    if (result.rowCount > 0) {
-      const eventIds = result.rows.map(row => row.id);
-
-      // Update all completed events (also set settlement_status)
-      await client.query(
-        `UPDATE events
-         SET completion_status = 'completed',
-             settlement_status = 'SETTLED',
-             completed_at = NOW(),
-             updated_at = NOW()
-         WHERE id = ANY($1::bigint[])`,
-        [eventIds]
-      );
-
-      console.log(`Completed ${eventIds.length} events automatically`);
-
-      // Issue rewards for each event (async, don't block)
-      for (const eventId of eventIds) {
-        try {
-          const rewards = await issueRewardsForEvent(eventId, null); // null = system
-          console.log(`Rewards issued for event ${eventId}`);
-
-          // Send reward notification emails
-          await sendRewardNotificationEmails(eventId, rewards)
-            .catch(err => console.error('Error sending reward emails:', err));
-        } catch (err) {
-          console.error(`Failed to issue rewards for event ${eventId}:`, err);
-        }
+    // Each event completes in its own transaction so one failure does not block the rest
+    let completedCount = 0;
+    for (const { id: eventId } of result.rows) {
+      try {
+        await client.query('BEGIN');
+        await completeEventInTransaction(client, eventId, { actorId: null, requireEnded: true });
+        await client.query('COMMIT');
+        completedCount++;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        console.error(`Failed to complete event ${eventId}:`, err.message);
+        continue;
       }
+
+      const rewards = await issueRewardsAfterCompletion(eventId, null); // null = system
+      if (!rewards.error) console.log(`Rewards issued for event ${eventId}`);
     }
+
+    if (completedCount > 0) console.log(`Completed ${completedCount} events automatically`);
 
     await markJobSuccess(runId);
   } catch (err) {

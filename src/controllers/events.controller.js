@@ -3,6 +3,7 @@ const { ok, fail } = require("../utils/standardResponse");
 const { logEventChange } = require("../middlewares/audit.middleware");
 const { BUYER_VISIBLE_EVENT_STATUS } = require("../utils/eventStatus");
 const { ensureEscrowLiabilityForEvent, markPayoutEligibleForEvent } = require("../services/escrowLiability.service");
+const { completeEventInTransaction, issueRewardsAfterCompletion, CompletionError } = require("../services/eventCompletion.service");
 const crypto = require("crypto");
 
 /**
@@ -159,6 +160,16 @@ async function createEvent(req, res) {
       true
     ];
 
+    // Escrow is held per territory, so every event needs one: the promoter's territory, else the default (1).
+    if (eventColumns.has("territory_id")) {
+      const territoryResult = await client.query(
+        `SELECT territory_id FROM promoter_profiles WHERE user_id = $1 LIMIT 1`,
+        [promoterId]
+      );
+      insertColumns.push("territory_id");
+      insertValues.push(territoryResult.rows[0]?.territory_id || 1);
+    }
+
     if (eventColumns.has("city_display")) {
       insertColumns.push("city_display");
       insertValues.push(city || null);
@@ -243,6 +254,10 @@ async function updateEvent(req, res) {
     if (event.status === 'cancelled' || event.status === 'cancellation_requested') {
       await client.query("ROLLBACK");
       return fail(res, req, 400, "INVALID_STATE", "Cancelled or cancellation-requested events cannot be edited");
+    }
+    if (event.status === 'completed') {
+      await client.query("ROLLBACK");
+      return fail(res, req, 400, "INVALID_STATE", "Completed events cannot be edited");
     }
 
     // Build dynamic update
@@ -566,6 +581,11 @@ async function submitEvent(req, res) {
       return fail(res, req, 400, "INVALID_STATE", "Cancelled or cancellation-requested events cannot be submitted for approval");
     }
 
+    if (event.status === 'completed') {
+      await client.query("ROLLBACK");
+      return fail(res, req, 400, "INVALID_STATE", "Completed events cannot be submitted for approval");
+    }
+
     const missingFields = await getEventSubmissionMissingFields(client, event, eventId);
 
     if (missingFields.length > 0) {
@@ -632,6 +652,11 @@ async function publishEvent(req, res) {
     if (event.status === 'cancelled' || event.status === 'cancellation_requested') {
       await client.query("ROLLBACK");
       return fail(res, req, 400, "INVALID_STATE", "Cancelled or cancellation-requested events cannot be published");
+    }
+
+    if (event.status === 'completed') {
+      await client.query("ROLLBACK");
+      return fail(res, req, 400, "INVALID_STATE", "Completed events cannot be published");
     }
 
     // Phase E4: Publish validation (client-aligned)
@@ -746,6 +771,10 @@ async function cancelEvent(req, res) {
     if (result.rows[0].status === 'cancellation_requested') {
       await client.query("ROLLBACK");
       return fail(res, req, 409, "DUPLICATE_REQUEST", "Cancellation request already submitted and pending admin review");
+    }
+    if (result.rows[0].status === 'completed') {
+      await client.query("ROLLBACK");
+      return fail(res, req, 400, "INVALID_STATE", "Completed events cannot be cancelled");
     }
 
     // Events that were never published (draft / pending_approval) have never
@@ -1454,12 +1483,7 @@ async function completeEvent(req, res) {
     const eventId = validateEventId(req.params.eventId);
     await client.query("BEGIN");
 
-    const { unauthorized, result } = await getEventForStatusAction(
-      client,
-      eventId,
-      req.user,
-      "status, end_at"
-    );
+    const { unauthorized, result } = await getEventForStatusAction(client, eventId, req.user, "status");
 
     if (unauthorized) {
       await client.query("ROLLBACK");
@@ -1471,30 +1495,28 @@ async function completeEvent(req, res) {
       return fail(res, req, 404, "NOT_FOUND", "Event not found");
     }
 
-    const event = result.rows[0];
-
-    if (event.status === 'cancelled' || event.status === 'cancellation_requested') {
-      await client.query("ROLLBACK");
-      return fail(res, req, 400, "INVALID_STATE", "Cancelled or cancellation-requested events cannot be completed");
-    }
-
-    await client.query(
-      `UPDATE events SET completion_status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE id = $1`,
-      [eventId]
-    );
-
-    try {
-      await markPayoutEligibleForEvent(eventId, { client });
-    } catch (liabilityErr) {
-      console.warn("[completeEvent] payout-eligible sync skipped:", liabilityErr.message);
-    }
+    // A promoter can complete only after the event has ended; the King can complete early.
+    const isKing = req.user.role === "kings_account";
+    const completed = await completeEventInTransaction(client, eventId, {
+      actorId: req.user.id,
+      requireEnded: !isKing,
+    });
 
     await client.query("COMMIT");
     await logEventChange(req, 'completed', eventId);
 
-    return ok(res, req, { id: parseInt(eventId, 10), completionStatus: 'completed', completedAt: new Date().toISOString() });
+    const rewards = await issueRewardsAfterCompletion(eventId, req.user.id);
+
+    return ok(res, req, {
+      id: completed.id,
+      status: 'completed',
+      completionStatus: 'completed',
+      completedAt: completed.completedAt,
+      rewards,
+    });
   } catch (err) {
     await client.query("ROLLBACK");
+    if (err instanceof CompletionError) return fail(res, req, err.status, err.code, err.message);
     return fail(res, req, 500, "INTERNAL_ERROR", err.message);
   } finally {
     client.release();

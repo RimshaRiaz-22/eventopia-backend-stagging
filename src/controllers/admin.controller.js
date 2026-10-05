@@ -12,6 +12,8 @@ const PlatformLedgerService = require("../services/platformLedger.service");
 const TerritoryLicenceInventoryService = require("../services/territoryLicenceInventory.service");
 const { TERRITORY_STATUS } = require("../config/territory.config");
 const { ensurePromoterCreditWallet } = require("../services/promoterCreditWallet.service");
+const { ensurePromoterProfile } = require("../services/escrowLiability.service");
+const { completeEventInTransaction, issueRewardsAfterCompletion, CompletionError } = require("../services/eventCompletion.service");
 const { ensureEscrowLiabilityForEvent } = require("../services/escrowLiability.service");
 const { getEscrowColumns, adjustEscrowPence } = require("../services/escrowAccount.util");
 const {
@@ -109,6 +111,7 @@ async function approvePromoterApplication(req, res) {
     }
 
     await ensurePromoterCreditWallet(client, application.user_id);
+    await ensurePromoterProfile(client, application.user_id);
 
     // Update invoice status if exists
     await client.query(
@@ -259,74 +262,25 @@ async function completeEvent(req, res) {
     const { eventId } = req.params;
     const adminId = req.user.id;
 
-    // Get event
-    const eventResult = await client.query(
-      'SELECT * FROM events WHERE id = $1',
-      [eventId]
-    );
-
-    if (eventResult.rowCount === 0) {
-      await client.query('ROLLBACK');
-      return fail(res, req, 404, "NOT_FOUND", "Event not found");
-    }
-
-    const event = eventResult.rows[0];
-
-    // Validate event can be completed
-    if (event.status === 'cancelled') {
-      await client.query('ROLLBACK');
-      return fail(res, req, 400, "INVALID_STATE", "Cancelled events cannot be completed");
-    }
-
-    if (event.completion_status === 'completed') {
-      await client.query('ROLLBACK');
-      return fail(res, req, 400, "ALREADY_COMPLETED", "Event already completed");
-    }
-
-    // Update event with completion info
-    await client.query(
-      `UPDATE events
-       SET completion_status = 'completed',
-           completed_at = NOW(),
-           completed_by = $1,
-           updated_at = NOW()
-       WHERE id = $2`,
-      [adminId, eventId]
-    );
+    // The King may complete an event before its end time
+    const completed = await completeEventInTransaction(client, eventId, { actorId: adminId, requireEnded: false });
 
     await client.query('COMMIT');
     await logEventChange(req, 'admin_completed', parseInt(eventId, 10));
 
-    // Issue rewards (separate transaction)
-    let rewardsInfo = null;
-    try {
-      const rewards = await issueRewardsForEvent(eventId, adminId);
-      rewardsInfo = {
-        promoterReward: rewards.promoterReward,
-        ticketsSold: rewards.ticketsSold
-      };
-
-      // Send notifications (async, don't wait)
-      sendRewardNotificationEmails(eventId, rewards).catch(err =>
-        console.error('Error sending reward emails:', err)
-      );
-    } catch (rewardErr) {
-      // Event is completed, but rewards failed - don't fail the request
-      console.error('Failed to issue rewards:', rewardErr);
-      rewardsInfo = {
-        error: rewardErr.message
-      };
-    }
+    // Rewards are issued after the event is safely completed; a failure here does not undo the completion
+    const rewards = await issueRewardsAfterCompletion(eventId, adminId);
 
     return ok(res, req, {
-      id: parseInt(eventId, 10),
+      id: completed.id,
+      status: 'completed',
       completionStatus: 'completed',
-      completedAt: new Date().toISOString(),
-      completedBy: adminId,
-      rewardsIssued: rewardsInfo
+      completedAt: completed.completedAt,
+      rewards,
     });
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query("ROLLBACK");
+    if (err instanceof CompletionError) return fail(res, req, err.status, err.code, err.message);
     return fail(res, req, 500, "INTERNAL_ERROR", err.message);
   } finally {
     client.release();

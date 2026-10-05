@@ -48,7 +48,7 @@ async function purchaseTicketsV1(req, res) {
       await client.query("BEGIN");
 
       const eventResult = await client.query(
-        `SELECT id, promoter_id, territory_id, status FROM events WHERE id = $1`,
+        `SELECT id, promoter_id, territory_id, status, end_at FROM events WHERE id = $1`,
         [eventId]
       );
       if (eventResult.rowCount === 0) {
@@ -59,6 +59,11 @@ async function purchaseTicketsV1(req, res) {
       if (!isBuyerVisibleEventStatus(event.status)) {
         await client.query("ROLLBACK");
         return fail(res, req, 400, "EVENT_NOT_LIVE", `Event is not live (must be ${BUYER_VISIBLE_EVENT_STATUS})`);
+      }
+
+      if (event.end_at && new Date(event.end_at).getTime() < Date.now()) {
+        await client.query("ROLLBACK");
+        return fail(res, req, 400, "EVENT_ENDED", "This event has already ended");
       }
 
       const tierResult = await client.query(

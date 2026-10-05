@@ -90,6 +90,24 @@ const createOrder = async (req, res) => {
 
     await client.query("BEGIN");
 
+    // Tickets can only be bought for a published event that has not ended
+    const sellable = await client.query(
+      `SELECT status, end_at FROM events WHERE id = $1`,
+      [eventIdNum]
+    );
+    if (sellable.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return fail(res, req, 404, "EVENT_NOT_FOUND", "Event not found");
+    }
+    if (sellable.rows[0].status !== "published") {
+      await client.query("ROLLBACK");
+      return fail(res, req, 400, "EVENT_NOT_LIVE", "Tickets are not on sale for this event");
+    }
+    if (sellable.rows[0].end_at && new Date(sellable.rows[0].end_at).getTime() < Date.now()) {
+      await client.query("ROLLBACK");
+      return fail(res, req, 400, "EVENT_ENDED", "This event has already ended");
+    }
+
     // ── Idempotency check ─────────────────────────────────────────────────────
     // Return existing order if same buyer + same key within 15 minutes
     const idempCheck = await client.query(
