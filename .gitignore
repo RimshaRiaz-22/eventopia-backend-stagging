@@ -20,3 +20,14 @@ wallet_buyer_postman_guide.md
 POSTMAN_TESTING_GUIDE_PHASE3.md
 CHARITY_POSTMAN_GUIDE.md
 NETWORK_MANAGER_POSTMAN_GUIDE.md
+# Docs & Postman
+docs/
+postman/
+*.postman_collection.json
+*.postman_environment.json
+AUTH.md
+AUTH_APIS.md
+AUTH_API_REFERENCE.md
+EVENT_MODULE.md
+EVENT_MODULE_APIS.md
+doc_env.md
