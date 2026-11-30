@@ -21,12 +21,12 @@ const {
 // ─────────────────────────────────────────────────────────────────────────────
 // SERVICE 1 — POST /api/orders
 // Create a new order in pending status
-// Auth: buyer
+// Auth: buyer or promoter (shared account can purchase tickets)
 // ─────────────────────────────────────────────────────────────────────────────
 router.post(
   "/",
   requireAuth,
-  requireRole("buyer"),
+  requireRole("buyer", "promoter"),
   createOrderLimiter,
   createOrder
 );
@@ -56,7 +56,7 @@ router.post(
 router.get(
   "/buyer/tickets",
   requireAuth,
-  requireRole("buyer"),
+  requireRole("buyer", "promoter"),
   getBuyerTickets
 );
 
@@ -64,21 +64,21 @@ router.get(
 router.get(
   "/buyer/tickets/cancelled-events",
   requireAuth,
-  requireRole("buyer"),
+  requireRole("buyer", "promoter"),
   getBuyerCancelledEventTickets
 );
 
 router.get(
   "/buyer/refunds",
   requireAuth,
-  requireRole("buyer"),
+  requireRole("buyer", "promoter"),
   getBuyerRefunds
 );
 
 router.post(
   "/buyer/refunds",
   requireAuth,
-  requireRole("buyer"),
+  requireRole("buyer", "promoter"),
   submitBuyerRefund
 );
 
@@ -90,7 +90,7 @@ router.post(
 router.get(
   "/buyer/tickets/:itemId/qr",
   requireAuth,
-  requireRole("buyer"),
+  requireRole("buyer", "promoter"),
   getTicketQR
 );
 

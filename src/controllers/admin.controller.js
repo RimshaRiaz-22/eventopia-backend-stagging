@@ -20,6 +20,7 @@ const {
   getReferralPoolAdminView,
   approveReferralPayout,
 } = require("../services/promoterReferral.service");
+const { attemptStripeRefund } = require("../services/refundProcessor.service");
 
 /**
  * Approve Promoter application
@@ -319,7 +320,7 @@ async function cancelEvent(req, res) {
       return fail(res, req, 400, "INVALID_STATE", "Event is already cancelled");
     }
 
-    if (event.completion_status === 'completed') {
+    if (event.completion_status === 'completed' || event.status === 'completed') {
       await client.query('ROLLBACK');
       return fail(res, req, 400, "INVALID_STATE", "Completed events cannot be cancelled");
     }
@@ -453,19 +454,50 @@ async function approvePendingEvent(req, res) {
 
     const event = eventResult.rows[0];
 
-    if (event.status === "active") {
+    // Already live for buyers — idempotent success
+    if (event.status === "published") {
       await client.query("ROLLBACK");
-      return fail(res, req, 400, "INVALID_STATE", "Event is already active");
+      return ok(res, req, {
+        id: parseInt(eventId, 10),
+        status: "published",
+        message: "Event is already published",
+      });
+    }
+
+    // Legacy rows may still be `active` from the old approve path — promote to published
+    if (event.status === "active") {
+      await client.query(
+        `UPDATE events
+         SET status = 'published',
+             published_at = COALESCE(published_at, NOW()),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [eventId]
+      );
+      try {
+        await ensureEscrowLiabilityForEvent(parseInt(eventId, 10), { client });
+      } catch (liabilityErr) {
+        console.warn("[approvePendingEvent] liability sync skipped:", liabilityErr.message);
+      }
+      await client.query("COMMIT");
+      await logEventChange(req, "kings_account_approved", parseInt(eventId, 10));
+      return ok(res, req, {
+        id: parseInt(eventId, 10),
+        status: "published",
+        publishedAt: new Date().toISOString(),
+        message: "Event promoted from active to published",
+      });
     }
 
     if (event.status !== "pending_approval") {
       await client.query("ROLLBACK");
-      return fail(res, req, 400, "INVALID_STATE", "Only pending approval events can be activated");
+      return fail(res, req, 400, "INVALID_STATE", "Only pending approval events can be approved");
     }
 
+    // Buyer-visible status is `published` (see eventStatus.js)
     await client.query(
       `UPDATE events
-       SET status = 'active',
+       SET status = 'published',
            published_at = COALESCE(published_at, NOW()),
            updated_at = NOW()
        WHERE id = $1`,
@@ -483,9 +515,9 @@ async function approvePendingEvent(req, res) {
 
     return ok(res, req, {
       id: parseInt(eventId, 10),
-      status: "active",
+      status: "published",
       publishedAt: new Date().toISOString(),
-      message: "Event approved successfully"
+      message: "Event approved and published successfully"
     });
   } catch (err) {
     await client.query("ROLLBACK");
@@ -629,6 +661,9 @@ async function listRefundRequests(req, res) {
          rc.approved_at,
          rc.executed_at,
          rc.admin_notes,
+         rc.processor_status,
+         rc.processor_refund_id,
+         rc.processor_error,
          b.name AS buyer_name,
          b.email AS buyer_email,
          e.title AS event_title,
@@ -672,6 +707,11 @@ async function listRefundRequests(req, res) {
         approved_at: row.approved_at,
         executed_at: row.executed_at,
         admin_notes: row.admin_notes,
+        processor: {
+          status: row.processor_status || null,
+          refund_id: row.processor_refund_id || null,
+          error: row.processor_error || null,
+        },
         sla: {
           stage: "submitted_to_under_review",
           target_hours: 24,
@@ -727,8 +767,11 @@ async function applyApprovedRefundToEscrow(client, refundCase) {
 
   await client.query(
     `UPDATE tickets
-     SET status = 'REFUNDED'
-     WHERE order_item_id = (SELECT order_item_id FROM refund_cases WHERE id = $1)`,
+     SET status = 'REFUNDED',
+         refunded_at = COALESCE(refunded_at, NOW()),
+         updated_at = NOW()
+     WHERE order_item_id = (SELECT order_item_id FROM refund_cases WHERE id = $1)
+       AND status IS DISTINCT FROM 'REFUNDED'`,
     [refundCase.id]
   );
 }
@@ -739,6 +782,7 @@ async function applyApprovedRefundToEscrow(client, refundCase) {
  */
 async function approveRefundRequest(req, res) {
   const client = await pool.connect();
+  let refundCase = null;
   try {
     const refundCaseId = parseInt(req.params.id, 10);
     const { admin_notes } = req.body || {};
@@ -750,7 +794,7 @@ async function approveRefundRequest(req, res) {
     await client.query("BEGIN");
 
     const caseResult = await client.query(
-      `SELECT id, status, escrow_ring_fenced, amount, buyer_id, event_id
+      `SELECT id, status, escrow_ring_fenced, amount, buyer_id, event_id, order_item_id
        FROM refund_cases
        WHERE id = $1
        FOR UPDATE`,
@@ -762,7 +806,7 @@ async function approveRefundRequest(req, res) {
       return fail(res, req, 404, "NOT_FOUND", "Refund case not found");
     }
 
-    const refundCase = caseResult.rows[0];
+    refundCase = caseResult.rows[0];
 
     if (!["submitted", "under_review"].includes(refundCase.status)) {
       await client.query("ROLLBACK");
@@ -786,6 +830,7 @@ async function approveRefundRequest(req, res) {
       );
     }
 
+    // Ledger + escrow + invalidate tickets (card refund attempted after COMMIT)
     await applyApprovedRefundToEscrow(client, refundCase);
 
     await client.query(
@@ -817,14 +862,6 @@ async function approveRefundRequest(req, res) {
     );
 
     await client.query("COMMIT");
-
-    return ok(res, req, {
-      id: refundCaseId,
-      status: "approved",
-      approved_at: new Date().toISOString(),
-      admin_notes: admin_notes || null,
-      message: "Refund request approved successfully",
-    });
   } catch (err) {
     await client.query("ROLLBACK");
     console.error("Approve refund request error:", err);
@@ -832,6 +869,69 @@ async function approveRefundRequest(req, res) {
   } finally {
     client.release();
   }
+
+  // D8.3: Stripe test refund when PI known; else honest processor_pending
+  const refundCaseId = refundCase.id;
+  let paymentIntentId = null;
+  try {
+    const piRes = await pool.query(
+      `SELECT o.payment_intent_id
+       FROM order_items oi
+       JOIN orders o ON o.id = oi.order_id
+       WHERE oi.id = $1
+       LIMIT 1`,
+      [refundCase.order_item_id]
+    );
+    paymentIntentId = piRes.rows[0]?.payment_intent_id || null;
+  } catch (lookupErr) {
+    console.error("[approveRefund] payment_intent lookup:", lookupErr.message);
+  }
+
+  const processor = await attemptStripeRefund({
+    paymentIntentId,
+    amountPence: refundCase.amount,
+    refundCaseId,
+  });
+
+  try {
+    await pool.query(
+      `UPDATE refund_cases
+       SET status = $2,
+           processor_status = $3,
+           processor_refund_id = $4,
+           processor_error = $5,
+           executed_at = CASE WHEN $2 = 'completed' THEN NOW() ELSE executed_at END
+       WHERE id = $1`,
+      [
+        refundCaseId,
+        processor.case_status,
+        processor.processor_status,
+        processor.processor_refund_id,
+        processor.processor_error,
+      ]
+    );
+  } catch (updErr) {
+    console.error("[approveRefund] processor status update:", updErr.message);
+  }
+
+  return ok(res, req, {
+    id: refundCaseId,
+    status: processor.case_status,
+    approved_at: new Date().toISOString(),
+    admin_notes: null,
+    processor: {
+      status: processor.processor_status,
+      refund_id: processor.processor_refund_id,
+      error: processor.processor_error,
+    },
+    tickets_invalidated: true,
+    message:
+      processor.case_status === "completed"
+        ? "Refund approved and Stripe refund completed"
+        : processor.processor_status === "processor_pending"
+          ? "Refund approved; ticket invalidated; card refund marked processor pending"
+          : "Refund approved; ticket invalidated; check processor status",
+  });
 }
 
 /**

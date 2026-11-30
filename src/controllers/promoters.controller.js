@@ -2,7 +2,10 @@ const pool = require("../db");
 const bcrypt = require("bcryptjs");
 const { ensurePromoterCreditWallet } = require("../services/promoterCreditWallet.service");
 const { getWalletMeForUser } = require("../services/walletMe.service");
-const { ensureShareableReferralLinkForPromoter } = require("../services/promoterReferral.service");
+const {
+  ensureShareableReferralLinkForPromoter,
+  attributeNamedReferrer,
+} = require("../services/promoterReferral.service");
 
 /**
  * Setup Promoter Account (complete profile)
@@ -108,8 +111,18 @@ async function createApplication(req, res) {
       avatar_url,
       full_name,
       phone,
+      named_referrer,
+      how_heard,
     } = req.body;
     const userId = req.user.id;
+    const namedReferrerValue =
+      typeof named_referrer === "string" && named_referrer.trim()
+        ? named_referrer.trim().slice(0, 200)
+        : null;
+    const howHeardValue =
+      typeof how_heard === "string" && how_heard.trim()
+        ? how_heard.trim().slice(0, 200)
+        : null;
 
     // Validation
     if (!agreed_to_terms || !agreed_to_promoter_agreement || !agreed_to_activation_fee_terms) {
@@ -199,11 +212,20 @@ async function createApplication(req, res) {
     const appResult = await client.query(
       `
       INSERT INTO promoter_applications
-        (user_id, territory_name, avatar_url, agreed_to_terms, agreed_to_promoter_agreement, agreed_to_activation_fee_terms, account_status)
-      VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+        (user_id, territory_name, avatar_url, agreed_to_terms, agreed_to_promoter_agreement, agreed_to_activation_fee_terms, account_status, named_referrer, how_heard)
+      VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
       RETURNING *
       `,
-      [userId, territoryName, avatar_url || null, agreed_to_terms, agreed_to_promoter_agreement, agreed_to_activation_fee_terms]
+      [
+        userId,
+        territoryName,
+        avatar_url || null,
+        agreed_to_terms,
+        agreed_to_promoter_agreement,
+        agreed_to_activation_fee_terms,
+        namedReferrerValue,
+        howHeardValue,
+      ]
     );
 
     // Update user's account_status to pending_approval
@@ -235,6 +257,19 @@ async function createApplication(req, res) {
     await client.query("COMMIT");
 
     const application = appResult.rows[0];
+
+    // D6.2: if no token path already attributed this user, capture named referrer.
+    if (namedReferrerValue || howHeardValue) {
+      try {
+        await attributeNamedReferrer({
+          referredUserId: userId,
+          namedReferrer: namedReferrerValue,
+          howHeard: howHeardValue,
+        });
+      } catch (attrErr) {
+        console.error("[createApplication] attributeNamedReferrer:", attrErr.message);
+      }
+    }
 
     return res.status(201).json({
       error: false,

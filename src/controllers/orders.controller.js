@@ -27,8 +27,99 @@ const {
 } = require("../services/orderFulfillment.service");
 const { logTicketAudit } = require("../services/audit.service");
 const { logValidationAttempt } = require("../services/validationLog.service");
+const { MIN_FACE_PENCE, getBookingFeePence } = require("../services/tierResolver.service");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Compact event payload for order confirm / success screens. */
+async function getEventSummaryForOrder(db, eventId) {
+  if (!eventId) return null;
+  // Schema uses city_display + venue_address (not city / address_text).
+  const r = await db.query(
+    `SELECT
+       id,
+       title,
+       venue_name,
+       city_display AS city,
+       venue_address,
+       start_at,
+       end_at,
+       timezone,
+       format,
+       cover_image_url
+     FROM events
+     WHERE id = $1`,
+    [eventId]
+  );
+  if (!r.rowCount) return null;
+  const e = r.rows[0];
+  return {
+    id: e.id,
+    title: e.title,
+    venue_name: e.venue_name,
+    city: e.city,
+    venue_address: e.venue_address,
+    start_at: e.start_at,
+    end_at: e.end_at,
+    timezone: e.timezone,
+    format: e.format,
+    cover_image_url: e.cover_image_url,
+  };
+}
+
+/** Tickets minted for an order — same shape as confirm success `items`. */
+async function getOrderTicketItems(db, orderId) {
+  if (!orderId) return [];
+  const r = await db.query(
+    `SELECT
+       t.id AS ticket_id,
+       t.buyer_name AS attendee_name,
+       oi.ticket_name AS tier_name,
+       (oi.ticket_price_amount::numeric / 100) AS ticket_price,
+       (oi.ticket_booking_fee_amount::numeric / 100) AS booking_fee
+     FROM tickets t
+     JOIN order_items oi ON oi.id = t.order_item_id
+     WHERE t.order_id = $1
+     ORDER BY t.id`,
+    [orderId]
+  );
+  return r.rows.map((row) => ({
+    id: row.ticket_id,
+    ticket_id: row.ticket_id,
+    attendee_name: row.attendee_name,
+    tier_name: row.tier_name,
+    ticket_price: Number(row.ticket_price),
+    booking_fee: Number(row.booking_fee),
+    qr_code_url: `/api/buyer/tickets/${row.ticket_id}/qr`,
+  }));
+}
+
+/**
+ * Full completed-order payload for success screen.
+ * Used by confirm success, already-confirmed, and concurrent-lock paths
+ * so the client always receives event_id + event + items.
+ */
+async function buildCompletedOrderPayload(db, orderId) {
+  const orderResult = await db.query(
+    `SELECT id, event_id, status, payment_status
+     FROM orders
+     WHERE id = $1`,
+    [orderId]
+  );
+  if (!orderResult.rowCount) return null;
+  const order = orderResult.rows[0];
+  const [event, items] = await Promise.all([
+    getEventSummaryForOrder(db, order.event_id),
+    getOrderTicketItems(db, order.id),
+  ]);
+  return {
+    id: order.id,
+    event_id: order.event_id,
+    status: "completed",
+    event,
+    items,
+  };
+}
 
 // ─────────────────────────────────────────────
 // SERVICE 1 — POST /orders
@@ -179,6 +270,7 @@ const createOrder = async (req, res) => {
       }
       const baseOrder = {
         id: existing.id,
+        event_id: existing.event_id || eventIdNum,
         status: "pending",
         total_ticket_amount: Number(existing.subtotal_amount) / 100,
         total_booking_fee: Number(existing.booking_fee_amount) / 100,
@@ -186,6 +278,7 @@ const createOrder = async (req, res) => {
         expires_at: existing.expires_at,
         payment_intent_ref: existing.payment_intent_id,
         items: existing.items_json || [],
+        event: await getEventSummaryForOrder(pool, existing.event_id || eventIdNum),
       };
       const orderPayload = await enrichOrderPaymentFields(baseOrder, existing);
       if (existing.stripe_checkout_url) {
@@ -221,6 +314,20 @@ const createOrder = async (req, res) => {
 
       const tier = tierResult.rows[0];
 
+      // Provisional min paid face £0.01 (Build Lock #12). Free tickets not allowed without approval.
+      if (!Number.isInteger(Number(tier.price_amount)) || Number(tier.price_amount) < MIN_FACE_PENCE) {
+        await client.query("ROLLBACK");
+        return fail(
+          res,
+          req,
+          400,
+          "VALIDATION_ERROR",
+          `Ticket "${tier.name}" must be at least £0.01 (paid tickets only).`
+        );
+      }
+      // Always use rate-card fee from face price (ignore stale stored fee)
+      const bookingFeePence = getBookingFeePence(Number(tier.price_amount) / 100);
+
       const reservedResult = await client.query(
         `SELECT COALESCE(SUM(quantity), 0)::int AS reserved_qty
          FROM inventory_reservations
@@ -245,14 +352,14 @@ const createOrder = async (req, res) => {
         );
       }
 
-      totalTicketPence += tier.price_amount * qty;
-      totalBookingFeePence += tier.booking_fee_amount * qty;
+      totalTicketPence += Number(tier.price_amount) * qty;
+      totalBookingFeePence += bookingFeePence * qty;
 
       resolvedItems.push({
         ticket_type_id: tier.id,
         tier_name: tier.name,
-        ticket_price_amount: tier.price_amount,
-        ticket_booking_fee_amount: tier.booking_fee_amount,
+        ticket_price_amount: Number(tier.price_amount),
+        ticket_booking_fee_amount: bookingFeePence,
         quantity: qty,
         attendees,
       });
@@ -387,6 +494,22 @@ const createOrder = async (req, res) => {
         };
       } catch (stripeErr) {
         console.error("createOrder: Stripe Checkout session failed:", stripeErr);
+        try {
+          await pool.query(
+            `UPDATE inventory_reservations
+             SET status = 'cancelled', updated_at = NOW()
+             WHERE order_id = $1 AND status = 'active'`,
+            [orderId]
+          );
+          await pool.query(
+            `UPDATE orders
+             SET payment_status = 'failed', status = 'expired', updated_at = NOW()
+             WHERE id = $1 AND confirmed_at IS NULL`,
+            [orderId]
+          );
+        } catch (cleanupErr) {
+          console.error("createOrder: cleanup after Stripe failure:", cleanupErr.message);
+        }
         return fail(
           res,
           req,
@@ -399,6 +522,7 @@ const createOrder = async (req, res) => {
 
     const baseOrder = {
       id: orderId,
+      event_id: eventIdNum,
       status: "pending",
       total_ticket_amount: totalTicketPence / 100,
       total_booking_fee: totalBookingFeePence / 100,
@@ -406,6 +530,7 @@ const createOrder = async (req, res) => {
       expires_at: expiresAt,
       payment_intent_ref: finalPaymentIntentRef,
       items: responseItems,
+      event: await getEventSummaryForOrder(pool, eventIdNum),
     };
     const orderPayload = await enrichOrderPaymentFields(baseOrder, rowForEnrich);
     if (useStripe && typeof baseOrderStripe === "object") {
@@ -535,15 +660,17 @@ const confirmOrder = async (req, res) => {
           !!currentOrder.confirmed_at;
 
         if (isCompleted) {
+          const completedPayload = await buildCompletedOrderPayload(pool, currentOrder.id);
           return ok(
             res,
             req,
             {
-              order: {
+              order: completedPayload || {
                 id: currentOrder.id,
                 status: "completed",
               },
               processing: false,
+              already_completed: true,
             },
             200
           );
@@ -575,15 +702,17 @@ const confirmOrder = async (req, res) => {
               waitedMs,
               ms: Date.now() - startedAt,
             });
+            const completedPayload = await buildCompletedOrderPayload(pool, row.id);
             return ok(
               res,
               req,
               {
-                order: {
+                order: completedPayload || {
                   id: row.id,
                   status: "completed",
                 },
                 processing: false,
+                already_completed: true,
               },
               200
             );
@@ -635,8 +764,15 @@ const confirmOrder = async (req, res) => {
       await client.query("ROLLBACK");
       console.log("[confirmOrder:already-confirmed]", { orderId, ms: Date.now() - startedAt });
       if (isStripeOrder) {
+        const completedPayload = await buildCompletedOrderPayload(pool, order.id);
         return ok(res, req, {
-          order: { id: order.id, status: "completed" },
+          order: completedPayload || {
+            id: order.id,
+            event_id: order.event_id,
+            status: "completed",
+            event: await getEventSummaryForOrder(pool, order.event_id),
+            items: [],
+          },
           already_completed: true,
           escrow_entry_created: true,
           confirmation_email_sent: false,
@@ -797,11 +933,20 @@ const confirmOrder = async (req, res) => {
 
     console.log("[confirmOrder:done]", { orderId, ms: Date.now() - startedAt, escrowEntryCreated });
 
+    const eventSummary = await getEventSummaryForOrder(pool, order.event_id);
+    // Prefer minted items from fulfill; fall back to DB read if empty.
+    let items = fulfillResult.responseItems || [];
+    if (!items.length) {
+      items = await getOrderTicketItems(pool, order.id);
+    }
+
     return ok(res, req, {
       order: {
         id: order.id,
+        event_id: order.event_id,
         status: "completed",
-        items: fulfillResult.responseItems || [],
+        event: eventSummary,
+        items,
       },
       escrow_entry_created: escrowEntryCreated,
       confirmation_email_sent: false,
@@ -860,8 +1005,14 @@ const getBuyerTickets = async (req, res) => {
         e.id AS event_id,
         e.title AS event_title,
         e.start_at AS event_date,
+        e.end_at AS event_end_at,
         TO_CHAR(e.start_at, 'HH24:MI') AS event_start_time,
         e.venue_name,
+        e.venue_address,
+        e.city_display AS city,
+        e.timezone AS event_timezone,
+        e.format AS event_format,
+        e.cover_image_url,
         e.status AS event_status,
         o.id AS order_id,
         o.created_at AS order_created_at,
@@ -897,8 +1048,16 @@ const getBuyerTickets = async (req, res) => {
             id: row.event_id,
             title: row.event_title,
             date: row.event_date ? String(row.event_date) : null,
+            start_at: row.event_date ? String(row.event_date) : null,
+            end_at: row.event_end_at ? String(row.event_end_at) : null,
             start_time: row.event_start_time,
             venue_name: row.venue_name,
+            venue_address: row.venue_address || null,
+            city: row.city || null,
+            timezone: row.event_timezone || null,
+            format: row.event_format || null,
+            cover_image_url: row.cover_image_url || null,
+            coverImageUrl: row.cover_image_url || null,
             status: row.event_status,
           },
           order: {
@@ -1487,6 +1646,29 @@ const scanTicket = async (req, res) => {
       });
     }
 
+    // Promoter must own the event (events.promoter_id = user id). King/admin may scan any.
+    const roles = req.userRoles || [];
+    const isPrivileged =
+      roles.includes("admin") ||
+      roles.includes("kings_account") ||
+      req.user?.role === "admin" ||
+      req.user?.role === "kings_account";
+
+    if (!isPrivileged) {
+      const ownership = await pool.query(
+        `SELECT id FROM events WHERE id = $1 AND promoter_id = $2`,
+        [eventId, req.user?.id]
+      );
+      if (ownership.rowCount === 0) {
+        console.log("[scanTicket:forbidden]", { eventId, userId: req.user?.id, ms: Date.now() - startedAt });
+        return ok(res, req, {
+          valid: false,
+          reason: "FORBIDDEN",
+          message: "You cannot scan tickets for this event",
+        });
+      }
+    }
+
     console.log("[scanTicket:before-begin]", { eventId, ms: Date.now() - startedAt });
     await client.query("BEGIN");
     console.log("[scanTicket:after-begin]", { eventId, ms: Date.now() - startedAt });
@@ -1540,8 +1722,10 @@ const scanTicket = async (req, res) => {
       });
     }
 
+    const ticketStatus = String(item.ticket_status || "").toUpperCase();
+
     // ── ALREADY_USED ──────────────────────────────────────────────────────────
-    if (item.ticket_status === "USED") {
+    if (ticketStatus === "USED") {
       await client.query("ROLLBACK");
       console.log("[scanTicket:already-used]", { eventId, ticketId: item.id, ms: Date.now() - startedAt });
       return ok(res, req, {
@@ -1551,7 +1735,23 @@ const scanTicket = async (req, res) => {
       });
     }
 
-    // ── Mark as used ──────────────────────────────────────────────────────────
+    // ── REFUNDED / CANCELLED ──────────────────────────────────────────────────
+    if (ticketStatus === "REFUNDED" || ticketStatus === "CANCELLED") {
+      await client.query("ROLLBACK");
+      console.log("[scanTicket:invalid-status]", {
+        eventId,
+        ticketId: item.id,
+        ticketStatus,
+        ms: Date.now() - startedAt,
+      });
+      return ok(res, req, {
+        valid: false,
+        reason: ticketStatus,
+        message: `This ticket is ${ticketStatus.toLowerCase()} and cannot be admitted`,
+      });
+    }
+
+    // ── Mark as used (ACTIVE → USED = door check-in) ───────────────────────────
     console.log("[scanTicket:before-update-ticket-used]", { eventId, ticketId: item.id, ms: Date.now() - startedAt });
     await client.query(
       `UPDATE tickets

@@ -54,6 +54,7 @@ function buildPaginatedTierResponse(basePayload, rawPage, rawLimit) {
     },
     tiers: pagedTiers,
     referral_mode_active: basePayload.referral_mode_active,
+    provisional: true,
     retrieved_at: basePayload.retrieved_at,
   };
 }
@@ -174,6 +175,7 @@ async function getCreditTier(req, res) {
           booking_fee: bookingFee,
         }),
         referral_mode_active: referralModeActive,
+        provisional: true,
         retrieved_at: new Date().toISOString(),
       });
     }
@@ -219,6 +221,7 @@ async function getCreditTier(req, res) {
       territory_name: territory.name,
       tiers,
       referral_mode_active: referralModeActive,
+      provisional: true,
       retrieved_at: new Date().toISOString(),
     };
     tableCache.set(cacheKey, { payload, expiresAt: now + FIVE_MIN_MS });

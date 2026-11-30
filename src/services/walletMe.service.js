@@ -1,6 +1,7 @@
 
 const pool = require("../db");
 const { UNLOCK_THRESHOLD } = require("./promoterCreditWallet.service");
+const { SERVICE_FEE_RATE } = require("../config/credit.config");
 const { countSettledTicketsForPromoter } = require("./settledTicket.service");
 
 const WALLET_ROLES = ["promoter"];
@@ -88,7 +89,7 @@ async function loadPromoterMeta(userId) {
     walletId: pcw.rowCount ? pcw.rows[0].wallet_id : null,
     pcwStatus: pcw.rowCount ? pcw.rows[0].status : null,
     unlockDate: pcw.rowCount ? pcw.rows[0].unlock_date : null,
-    serviceFeeRate: pcw.rowCount ? Number(pcw.rows[0].service_fee_rate) : 0.1,
+    serviceFeeRate: pcw.rowCount ? Number(pcw.rows[0].service_fee_rate) : SERVICE_FEE_RATE,
     territoryId: pp.rowCount ? pp.rows[0].territory_id : null,
   };
 }
@@ -137,7 +138,7 @@ async function getWalletMeForUser(userId, userRoles) {
       lifetime_earned: lifetimeEarnedGbp,
     },
     service_fee: {
-      rate: 0.1,
+      rate: SERVICE_FEE_RATE,
       deducted_this_month: penceToGbp(feeTotals.thisMonthPence),
       deducted_lifetime: penceToGbp(feeTotals.lifetimePence),
     },
@@ -171,7 +172,7 @@ async function getWalletMeForUser(userId, userRoles) {
       base.balances.lifetime_earned = 0;
       base.withdrawal_eligibility = {
         eligible_percent: 0,
-        reason: "Wallet locked until 575 tickets threshold met",
+        reason: `Wallet locked until ${UNLOCK_THRESHOLD} settled tickets threshold met`,
       };
     } else {
       base.unlock_status = {

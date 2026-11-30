@@ -1,10 +1,35 @@
 const pool = require("../db");
 const { ok, fail } = require("../utils/standardResponse");
 const { logEventChange } = require("../middlewares/audit.middleware");
-const { BUYER_VISIBLE_EVENT_STATUS } = require("../utils/eventStatus");
+const {
+  BUYER_VISIBLE_EVENT_STATUS,
+  BUYER_VISIBLE_EVENT_STATUSES,
+} = require("../utils/eventStatus");
+
+const BUYER_VISIBLE_STATUS_SQL = BUYER_VISIBLE_EVENT_STATUSES.map((s) => `'${s}'`).join(", ");
 const { ensureEscrowLiabilityForEvent, markPayoutEligibleForEvent } = require("../services/escrowLiability.service");
 const { completeEventInTransaction, issueRewardsAfterCompletion, CompletionError } = require("../services/eventCompletion.service");
+const { getBookingFeePence } = require("../services/tierResolver.service");
 const crypto = require("crypto");
+
+/** Face price stays as stored (pence); booking fee always from rate-card tiers. */
+function withResolvedBookingFee(tt) {
+  const pricePence = Number(tt.priceAmount ?? tt.price_amount ?? 0);
+  let feePence = Number(tt.bookingFeeAmount ?? tt.booking_fee_amount ?? 0);
+  try {
+    if (pricePence >= 1) {
+      feePence = getBookingFeePence(pricePence / 100);
+    }
+  } catch (_) {
+    /* keep stored fee if price out of band */
+  }
+  return {
+    ...tt,
+    priceAmount: pricePence,
+    bookingFeeAmount: feePence,
+    totalAmount: pricePence + feePence,
+  };
+}
 
 /**
  * Validate and parse eventId
@@ -24,6 +49,23 @@ function validateEventId(eventId) {
  */
 function generateShareToken() {
   return crypto.randomBytes(32).toString("hex");
+}
+
+/** DB event_type_enum: online | in_person | hybrid | virtual */
+const EVENT_FORMAT_DB = ["online", "in_person", "hybrid", "virtual"];
+const EVENT_FORMAT_ALIASES = {
+  online_live: "online",
+  virtual_on_demand: "virtual",
+  online: "online",
+  in_person: "in_person",
+  hybrid: "hybrid",
+  virtual: "virtual",
+};
+
+function normalizeEventFormat(format) {
+  if (format == null || format === "") return format;
+  const key = String(format).trim().toLowerCase();
+  return EVENT_FORMAT_ALIASES[key] || key;
 }
 
 function canManageEventStatus(user) {
@@ -84,7 +126,7 @@ async function createEvent(req, res) {
       startAt,
       endAt,
       timezone = "Europe/London",
-      format = "in_person", // in_person, online_live, virtual_on_demand, hybrid
+      format: rawFormat = "in_person", // DB: in_person | online | virtual | hybrid (FE may send online_live / virtual_on_demand)
       accessMode = "ticketed", // ticketed, guest_list, mixed
       visibilityMode = "public", // public, private_link
       city,
@@ -97,6 +139,8 @@ async function createEvent(req, res) {
       tagNames,
     } = req.body;
 
+    const format = normalizeEventFormat(rawFormat);
+
     // Validation: the fields the Add Event form marks as required
     const missing = [];
     if (!title || !String(title).trim()) missing.push("title");
@@ -106,8 +150,8 @@ async function createEvent(req, res) {
     if (missing.length > 0) {
       return fail(res, req, 400, "VALIDATION_FAILED", `Required: ${missing.join(", ")}`);
     }
-    if (!["in_person", "online_live", "virtual_on_demand", "hybrid"].includes(format)) {
-      return fail(res, req, 400, "VALIDATION_FAILED", "format must be in_person, online_live, virtual_on_demand or hybrid");
+    if (!EVENT_FORMAT_DB.includes(format)) {
+      return fail(res, req, 400, "VALIDATION_FAILED", "format must be in_person, online, virtual or hybrid");
     }
     if (!["ticketed", "guest_list", "mixed"].includes(accessMode)) {
       return fail(res, req, 400, "VALIDATION_FAILED", "accessMode must be ticketed, guest_list or mixed");
@@ -221,7 +265,7 @@ async function updateEvent(req, res) {
       startAt,
       endAt,
       timezone,
-      format, // in_person, online_live, virtual_on_demand, hybrid
+      format: rawFormat, // DB: in_person | online | virtual | hybrid
       accessMode, // ticketed, guest_list, mixed
       visibilityMode, // public, private_link
       city,
@@ -275,7 +319,14 @@ async function updateEvent(req, res) {
     if (startAt !== undefined) addField("start_at", startAt);
     if (endAt !== undefined) addField("end_at", endAt);
     if (timezone !== undefined) addField("timezone", timezone);
-    if (format !== undefined) addField("format", format);
+    if (rawFormat !== undefined) {
+      const format = normalizeEventFormat(rawFormat);
+      if (!EVENT_FORMAT_DB.includes(format)) {
+        await client.query("ROLLBACK");
+        return fail(res, req, 400, "VALIDATION_FAILED", "format must be in_person, online, virtual or hybrid");
+      }
+      addField("format", format);
+    }
     if (accessMode !== undefined) addField("access_mode", accessMode);
     if (visibilityMode !== undefined) addField("visibility", visibilityMode);
     const eventColumns = await getEventsColumnSet(client);
@@ -713,9 +764,10 @@ async function pauseEvent(req, res) {
       return fail(res, req, 403, "FORBIDDEN", "Only promoters or kings_account can update event status");
     }
 
-    if (result.rowCount === 0 || result.rows[0].status !== 'published') {
+    const currentStatus = result.rows[0]?.status;
+    if (result.rowCount === 0 || !["published", "active"].includes(currentStatus)) {
       await client.query("ROLLBACK");
-      return fail(res, req, 400, "INVALID_STATE", "Only published events can be paused");
+      return fail(res, req, 400, "INVALID_STATE", "Only published (or legacy active) events can be paused");
     }
 
     await client.query(
@@ -988,14 +1040,14 @@ async function getPromoterEventDetail(req, res) {
     [eventId]
   );
 
-  event.ticketTypes = ticketTypesResult.rows.map(tt => {
+  event.ticketTypes = ticketTypesResult.rows.map((tt) => {
     const capacityTotal = tt.capacityTotal;
     const capacitySold = tt.capacitySold || 0;
     const capacityRemaining = capacityTotal
       ? capacityTotal - capacitySold
       : null;
 
-    return {
+    return withResolvedBookingFee({
       id: tt.id,
       name: tt.name,
       description: tt.description,
@@ -1012,7 +1064,7 @@ async function getPromoterEventDetail(req, res) {
       visibility: tt.visibility,
       status: tt.status,
       sortOrder: tt.sortOrder,
-    };
+    });
   });
 
   return ok(res, req, event);
@@ -1041,7 +1093,7 @@ async function getEventsList(req, res) {
     const offset = (pageNum - 1) * pageSizeNum;
 
     // Build WHERE conditions
-    const conditions = [`e.status = '${BUYER_VISIBLE_EVENT_STATUS}'`, "e.visibility = 'public'"];
+    const conditions = [`e.status IN (${BUYER_VISIBLE_STATUS_SQL})`, "e.visibility = 'public'"];
     const params = [];
     let paramCount = 1;
 
@@ -1198,24 +1250,68 @@ async function getEventsList(req, res) {
 /**
  * Phase E5: Public event detail (buyers)
  * GET /events/:id
+ *
+ * Live public events (published/active) are always visible.
+ * Completed/cancelled public events are visible only to authenticated buyers
+ * who hold a paid ticket for that event (read-only; no ticket types for purchase).
  */
 async function getEventDetail(req, res) {
   try {
     const eventId = validateEventId(req.params.id);
 
-    // Only buyer-visible + public events
-    const eventResult = await pool.query(
+    // Live buyer-visible + public events
+    let eventResult = await pool.query(
       `SELECT
         e.*,
         u.name as promoter_name
        FROM events e
        LEFT JOIN users u ON u.id = e.promoter_id
-       WHERE e.id = $1 AND e.status = '${BUYER_VISIBLE_EVENT_STATUS}' AND e.visibility = 'public'`,
+       WHERE e.id = $1 AND e.status IN (${BUYER_VISIBLE_STATUS_SQL}) AND e.visibility = 'public'`,
       [eventId]
     );
 
+    let allowTicketPurchase = true;
+
     if (eventResult.rowCount === 0) {
-      return fail(res, req, 404, "NOT_FOUND", "Event not found or not accessible");
+      // Ended events: ticket holders only (optionalAuth may set req.user)
+      const endedResult = await pool.query(
+        `SELECT
+          e.*,
+          u.name as promoter_name
+         FROM events e
+         LEFT JOIN users u ON u.id = e.promoter_id
+         WHERE e.id = $1
+           AND e.status IN ('completed', 'cancelled')
+           AND e.visibility = 'public'`,
+        [eventId]
+      );
+
+      if (endedResult.rowCount === 0) {
+        return fail(res, req, 404, "NOT_FOUND", "Event not found or not accessible");
+      }
+
+      const userId = req.user?.id;
+      if (!userId) {
+        return fail(res, req, 404, "NOT_FOUND", "Event not found or not accessible");
+      }
+
+      const ticketHold = await pool.query(
+        `SELECT 1
+         FROM tickets t
+         JOIN orders o ON o.id = t.order_id
+         WHERE t.event_id = $1
+           AND o.buyer_user_id = $2
+           AND o.payment_status = 'paid'
+         LIMIT 1`,
+        [eventId, userId]
+      );
+
+      if (ticketHold.rowCount === 0) {
+        return fail(res, req, 404, "NOT_FOUND", "Event not found or not accessible");
+      }
+
+      eventResult = endedResult;
+      allowTicketPurchase = false;
     }
 
     const event = eventResult.rows[0];
@@ -1242,9 +1338,12 @@ async function getEventDetail(req, res) {
       [eventId]
     );
 
-    // Get ticket types (if access mode includes ticketed)
+    // Ticket types only for live purchasable events
     let ticketTypes = [];
-    if (event.access_mode === 'ticketed' || event.access_mode === 'mixed') {
+    if (
+      allowTicketPurchase &&
+      (event.access_mode === "ticketed" || event.access_mode === "mixed")
+    ) {
       const ticketTypesResult = await pool.query(
         `SELECT
           id, name, description, currency, price_amount as "priceAmount",
@@ -1263,14 +1362,14 @@ async function getEventDetail(req, res) {
         [eventId]
       );
 
-      ticketTypes = ticketTypesResult.rows.map(tt => {
+      ticketTypes = ticketTypesResult.rows.map((tt) => {
         const capacityTotal = tt.capacityTotal;
         const capacitySold = tt.capacitySold || 0;
         const capacityRemaining = capacityTotal
           ? capacityTotal - capacitySold
           : null; // Unlimited if capacity_total is null
 
-        return {
+        return withResolvedBookingFee({
           id: tt.id,
           name: tt.name,
           description: tt.description,
@@ -1285,7 +1384,7 @@ async function getEventDetail(req, res) {
           capacityRemaining: capacityRemaining,
           perOrderLimit: tt.perOrderLimit,
           status: tt.status,
-        };
+        });
       });
     }
 
@@ -1294,6 +1393,7 @@ async function getEventDetail(req, res) {
         id: event.id,
         title: event.title,
         description: event.description,
+        status: event.status,
         startAt: event.start_at,
         endAt: event.end_at,
         timezone: event.timezone,
@@ -1334,7 +1434,7 @@ async function getEventByShareToken(req, res) {
         u.name as promoter_name
        FROM events e
        LEFT JOIN users u ON u.id = e.promoter_id
-       WHERE e.share_token = $1 AND e.status = '${BUYER_VISIBLE_EVENT_STATUS}' AND e.visibility = 'private_link'`,
+       WHERE e.share_token = $1 AND e.status IN (${BUYER_VISIBLE_STATUS_SQL}) AND e.visibility = 'private_link'`,
       [shareToken]
     );
 
@@ -1396,19 +1496,21 @@ async function getEventByShareToken(req, res) {
         [event.id]
       );
 
-      ticketTypes = ticketTypesResult.rows.map(tt => ({
-        id: tt.id,
-        name: tt.name,
-        currency: tt.currency,
-        priceAmount: tt.priceAmount,
-        bookingFeeAmount: tt.bookingFeeAmount,
-        totalAmount: parseInt(tt.totalAmount, 10),
-        salesStartAt: tt.salesStartAt,
-        salesEndAt: tt.salesEndAt,
-        capacityTotal: tt.capacityTotal,
-        remaining: null,
-        status: tt.status,
-      }));
+      ticketTypes = ticketTypesResult.rows.map((tt) =>
+        withResolvedBookingFee({
+          id: tt.id,
+          name: tt.name,
+          currency: tt.currency,
+          priceAmount: tt.priceAmount,
+          bookingFeeAmount: tt.bookingFeeAmount,
+          totalAmount: parseInt(tt.totalAmount, 10),
+          salesStartAt: tt.salesStartAt,
+          salesEndAt: tt.salesEndAt,
+          capacityTotal: tt.capacityTotal,
+          remaining: null,
+          status: tt.status,
+        })
+      );
     }
 
     const response = {
@@ -1444,33 +1546,80 @@ async function getEventByShareToken(req, res) {
 /**
  * Phase E6: Event performance metrics
  * GET /promoter/events/:eventId/performance
+ *
+ * Sold / revenue from paid tickets; check-in counts from ticket status.
+ * Amounts are integer pence for FE display.
  */
 async function getEventPerformance(req, res) {
-  const eventId = validateEventId(req.params.eventId);
+  try {
+    const eventId = validateEventId(req.params.eventId);
 
-  const eventResult = await pool.query(
-    `SELECT e.tickets_sold,
-            (SELECT COUNT(*)::int FROM event_views ev WHERE ev.event_id = e.id) AS views_count
-     FROM events e WHERE e.id = $1`,
-    [eventId]
-  );
+    const eventResult = await pool.query(
+      `SELECT e.tickets_sold,
+              (SELECT COUNT(*)::int FROM event_views ev WHERE ev.event_id = e.id) AS views_count
+       FROM events e WHERE e.id = $1`,
+      [eventId]
+    );
 
-  const ticketsSold = eventResult.rows[0]?.tickets_sold || 0;
-  const viewsCount = eventResult.rows[0]?.views_count || 0;
-  const conversionRate = viewsCount > 0 ? (ticketsSold / viewsCount) * 100 : 0;
+    if (eventResult.rowCount === 0) {
+      return fail(res, req, 404, "NOT_FOUND", "Event not found");
+    }
 
-  const performance = {
-    eventId: parseInt(eventId, 10),
-    ticketsSold,
-    viewsCount,
-    conversionRate: Math.round(conversionRate * 100) / 100,
-    grossRevenue: 0, // Placeholder
-    bookingFeesCollected: 0, // Placeholder
-    refundsTotal: 0, // Placeholder
-    generatedAt: new Date().toISOString(),
-  };
+    const ticketsSold = Number(eventResult.rows[0]?.tickets_sold || 0);
+    const viewsCount = Number(eventResult.rows[0]?.views_count || 0);
+    const conversionRate = viewsCount > 0 ? (ticketsSold / viewsCount) * 100 : 0;
 
-  return ok(res, req, performance);
+    // Paid ticket finance (face + booking fee) + status breakdown
+    const financeResult = await pool.query(
+      `SELECT
+         COUNT(*)::int AS ticket_count,
+         COALESCE(SUM(oi.ticket_price_amount), 0)::bigint AS gross_face_pence,
+         COALESCE(SUM(oi.ticket_booking_fee_amount), 0)::bigint AS booking_fees_pence,
+         COALESCE(SUM(CASE WHEN UPPER(t.status) = 'USED' THEN 1 ELSE 0 END), 0)::int AS checked_in_count,
+         COALESCE(SUM(CASE WHEN UPPER(t.status) = 'ACTIVE' THEN 1 ELSE 0 END), 0)::int AS active_count,
+         COALESCE(SUM(CASE WHEN UPPER(t.status) IN ('REFUNDED', 'CANCELLED') THEN 1 ELSE 0 END), 0)::int AS refunded_count,
+         COALESCE(SUM(
+           CASE WHEN UPPER(t.status) IN ('REFUNDED', 'CANCELLED')
+             THEN oi.ticket_price_amount + oi.ticket_booking_fee_amount
+             ELSE 0
+           END
+         ), 0)::bigint AS refunds_total_pence
+       FROM tickets t
+       JOIN order_items oi ON oi.id = t.order_item_id
+       JOIN orders o ON o.id = t.order_id
+       WHERE t.event_id = $1
+         AND LOWER(o.payment_status) = 'paid'`,
+      [eventId]
+    );
+
+    const fin = financeResult.rows[0] || {};
+    const paidTicketCount = Number(fin.ticket_count || 0);
+    const grossRevenue = Number(fin.gross_face_pence || 0);
+    const bookingFeesCollected = Number(fin.booking_fees_pence || 0);
+    const refundsTotal = Number(fin.refunds_total_pence || 0);
+    const checkedInCount = Number(fin.checked_in_count || 0);
+    const activeCount = Number(fin.active_count || 0);
+    const refundedCount = Number(fin.refunded_count || 0);
+
+    const performance = {
+      eventId: parseInt(eventId, 10),
+      ticketsSold: Math.max(ticketsSold, paidTicketCount),
+      paidTicketCount,
+      viewsCount,
+      conversionRate: Math.round(conversionRate * 100) / 100,
+      grossRevenue,
+      bookingFeesCollected,
+      refundsTotal,
+      checkedInCount,
+      activeCount,
+      refundedCount,
+      generatedAt: new Date().toISOString(),
+    };
+
+    return ok(res, req, performance);
+  } catch (err) {
+    return fail(res, req, 500, "INTERNAL_ERROR", err.message);
+  }
 }
 
 /**

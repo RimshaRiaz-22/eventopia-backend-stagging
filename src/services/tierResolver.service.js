@@ -1,6 +1,9 @@
 /**
  * Tier Resolver — maps ticket_price (GBP) to tier label, booking_fee, and distributable pool.
- * Day 7: booking_fee is always system-calculated; promoter never sets it.
+ * Booking fee is always system-calculated; promoter never sets it.
+ *
+ * PROVISIONAL / MOLDABLE until Credit System Build Manual is approved (Build Lock #4).
+ * Min paid face: £0.01 (1 pence) + Tier 1 fee £1.85 = £1.86 headline min.
  *
  * Bands (roadmap):
  * Tier 1: £0.01–£5.99  → £1.85
@@ -10,6 +13,9 @@
  * Tier 5: £60.01–£99.99→ £4.50
  * Tier 6: £100.00+     → £5.85
  */
+
+/** Minimum face value in pence for a paid ticket (£0.01). */
+const MIN_FACE_PENCE = 1;
 
 const TIERS = [
   { tier_label: 1, min: 0.01, max: 5.99, booking_fee: 1.85 },
@@ -61,4 +67,5 @@ module.exports = {
   resolveTier,
   getBookingFeePence,
   TIERS,
+  MIN_FACE_PENCE,
 };

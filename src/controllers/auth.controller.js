@@ -68,6 +68,18 @@ function mapUserForResponse(user) {
   };
 }
 
+/**
+ * Session roles for JWT. Promoters also get buyer so one account can buy tickets
+ * and manage events (Build Lock #1). Guru/NM are never issued.
+ */
+function resolveSessionRoles(role) {
+  if (!role) return [];
+  if (role === "guru" || role === "network_manager") return [];
+  if (role === "promoter") return ["promoter", "buyer"];
+  if (role === "admin") return ["admin", "kings_account"];
+  return [role];
+}
+
 /* =======================
    OTP VERIFY (email verification)
    POST /auth/otp/verify
@@ -250,7 +262,7 @@ if (errors.length > 0) {
       userId: user.id,
       ip: req.ip,
       userAgent: req.headers["user-agent"],
-      roles: [updatedUser.role],
+      roles: resolveSessionRoles(updatedUser.role),
       rolesVersion: updatedUser.roles_version || 1,
     });
 
@@ -264,6 +276,7 @@ if (errors.length > 0) {
         emailStatus: "verified",
         setupRequired: !updatedUser.name,
         role: updatedUser.role,
+        roles: resolveSessionRoles(updatedUser.role),
         user: {
           ...mapUserForResponse(updatedUser),
           role: updatedUser.role,
@@ -939,7 +952,7 @@ async function login(req, res) {
               deviceId: deviceId || null,
               ip: req.ip,
               userAgent: req.headers["user-agent"],
-              roles: [user.role],
+              roles: resolveSessionRoles(user.role),
               rolesVersion: user.roles_version || 1,
             });
             onboardingBlock.data.accessToken = session.accessToken;
@@ -1020,12 +1033,13 @@ async function login(req, res) {
     );
 
     // Create session with JWT tokens
+    const sessionRoles = resolveSessionRoles(user.role);
     const session = await createSession({
       userId: user.id,
       deviceId: deviceId || null,
       ip: req.ip,
       userAgent: req.headers["user-agent"],
-      roles: [user.role],
+      roles: sessionRoles,
       rolesVersion: user.roles_version || 1,
     });
 
@@ -1045,6 +1059,7 @@ async function login(req, res) {
         accountStatus,
         emailStatus,
         role: activeRole,
+        roles: sessionRoles,
         user: {
           ...mapUserForResponse(user),
           role: activeRole,
@@ -1281,12 +1296,13 @@ async function oauthRegister(req, res) {
     }
 
     // Create session for approved/active users
+    const sessionRoles = resolveSessionRoles(user.role);
     const session = await createSession({
       userId: user.id,
       deviceId: deviceId || null,
       ip: req.ip,
       userAgent: req.headers["user-agent"],
-      roles: [user.role],
+      roles: sessionRoles,
       rolesVersion: user.roles_version || 1,
     });
 
@@ -1302,6 +1318,7 @@ async function oauthRegister(req, res) {
         email,
         userId: user.user_no ?? user.id,
         accessToken: session.accessToken,
+        roles: sessionRoles,
         "expires-at": session.expiresAt,
         setupRequired,
         accountStatus: user.account_status || "active",
@@ -1512,12 +1529,13 @@ async function verifyEmail(req, res) {
       });
     }
 
+    const sessionRoles = resolveSessionRoles(user.role);
     const session = await createSession({
       userId: user.id,
       deviceId: req.body.deviceId || null,
       ip: req.ip,
       userAgent: req.headers["user-agent"],
-      roles: [user.role],
+      roles: sessionRoles,
       rolesVersion: user.roles_version || 1,
     });
 
@@ -1529,6 +1547,7 @@ async function verifyEmail(req, res) {
         userId: user.user_no ?? user.id,
         accessToken: session.accessToken,
         "expires-at": session.expiresAt,
+        roles: sessionRoles,
         user: {
           ...mapUserForResponse(user),
           role: user.role,
@@ -1916,128 +1935,26 @@ async function kingsRegister(req, res) {
   }
 }
 
+/**
+ * King login OTP is retired (Build Lock #21). Use POST /auth/login with email + password.
+ * Endpoints kept so old clients get a clear error instead of silent OTP mail.
+ */
 async function kingsSendOtp(req, res) {
-  try {
-    const { email } = req.body;
-
-    const userResult = await pool.query(
-      `SELECT * FROM users 
-       WHERE email = $1 
-       AND role = 'kings_account'
-       AND status = 'active'`,
-      [email]
-    );
-
-    if (userResult.rowCount === 0) {
-      return res.status(403).json({
-        error: true,
-        message: "Access denied.",
-        data: { email },
-      });
-    }
-
-    const otpResult = await createOtp({
-      email,
-      purpose: "kings_login",
-    });
-
-    return res.json({
-      error: false,
-      message:
-        "A verification code has been sent to your email address. Please check your inbox.",
-      data: {
-        email,
-        challengeId: otpResult.challengeId,   // 🔥 ADD THIS
-        "expires-in": otpResult.expiresIn,
-        ...(process.env.NODE_ENV === "development" && { otp: otpResult.otp }),
-      },
-    });
-
-  } catch (err) {
-    console.error("Kings send OTP error:", err);
-    return res.status(500).json({
-      error: true,
-      message: "Unable to send OTP.",
-      data: null,
-    });
-  }
+  return res.status(410).json({
+    error: true,
+    message:
+      "King login OTP is disabled. Sign in with email and password using the Kings Account toggle on the login page.",
+    data: { email: req.body?.email || null, usePasswordLogin: true },
+  });
 }
+
 async function kingsVerifyOtp(req, res) {
-  try {
-    const { email, otp, challengeId } = req.body;
-
-    if (!email || !otp || !challengeId) {
-      return res.status(400).json({
-        error: true,
-        message: "Email, OTP and challengeId are required.",
-        data: { email: email || null },
-      });
-    }
-
-    const userResult = await pool.query(
-      `SELECT * FROM users 
-       WHERE email = $1 
-       AND role = 'kings_account'
-       AND status = 'active'`,
-      [email]
-    );
-
-    if (userResult.rowCount === 0) {
-      return res.status(403).json({
-        error: true,
-        message: "Access denied.",
-        data: { email },
-      });
-    }
-
-    try {
-      await verifyOtp({
-        challengeId,
-        email,
-        otp,
-      });
-    } catch (err) {
-      return res.status(400).json({
-        error: true,
-        message: err.message,
-        data: { email },
-      });
-    }
-
-    const user = userResult.rows[0];
-
-    const session = await createSession({
-      userId: user.id,
-      ip: req.ip,
-      userAgent: req.headers["user-agent"],
-      roles: ["kings_account"],
-      rolesVersion: user.roles_version || 1,
-    });
-
-    await pool.query(
-      `UPDATE users SET last_login_at = NOW() WHERE id = $1`,
-      [user.id]
-    );
-
-    return res.json({
-      error: false,
-      message: "Login successful.",
-      data: {
-        email: user.email,
-        role: "kings_account",
-        accessToken: session.accessToken,
-        expiresAt: session.expiresAt,
-      },
-    });
-
-  } catch (err) {
-    console.error("Kings verify OTP error:", err);
-    return res.status(500).json({
-      error: true,
-      message: "Unable to verify OTP.",
-      data: null,
-    });
-  }
+  return res.status(410).json({
+    error: true,
+    message:
+      "King login OTP is disabled. Sign in with email and password using the Kings Account toggle on the login page.",
+    data: { email: req.body?.email || null, usePasswordLogin: true },
+  });
 }
 
 /**
@@ -2636,12 +2553,13 @@ async function promoterRegisterViaReferral(req, res) {
     await client.query("COMMIT");
     client.release();
 
-    // SESSION
+    // SESSION — promoter also receives buyer for shared ticket wallet
+    const sessionRoles = resolveSessionRoles("promoter");
     const session = await createSession({
       userId: user.id,
       ip: req.ip,
       userAgent: req.headers["user-agent"],
-      roles: ["promoter"],
+      roles: sessionRoles,
       rolesVersion: user.roles_version || 1,
     });
 
@@ -2651,6 +2569,7 @@ async function promoterRegisterViaReferral(req, res) {
       data: {
         access_token: session.accessToken,
         expires_at: session.expiresAt,
+        roles: sessionRoles,
         user: {
           id: user.id,
           name: user.name,

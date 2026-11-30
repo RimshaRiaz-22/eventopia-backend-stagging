@@ -17,14 +17,14 @@ const { requireAuth, requireRole } = require("../middlewares/auth.middleware");
 
 const { getBuyerTickets, getTicketQR, scanTicket } = require("../controllers/orders.controller");
 
-// Service 3 — GET /api/buyer/tickets
-router.get("/buyer/tickets", requireAuth, requireRole("buyer"), getBuyerTickets);
+// Service 3 — GET /api/buyer/tickets (promoter may also buy tickets)
+router.get("/buyer/tickets", requireAuth, requireRole("buyer", "promoter"), getBuyerTickets);
 
 // Service 4 — GET /api/buyer/tickets/:itemId/qr
 router.get(
   "/buyer/tickets/:itemId/qr",
   requireAuth,
-  requireRole("buyer"),
+  requireRole("buyer", "promoter"),
   getTicketQR
 );
 

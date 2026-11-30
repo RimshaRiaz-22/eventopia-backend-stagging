@@ -1,5 +1,6 @@
 const pool = require("../db");
 const { ok, fail } = require("../utils/standardResponse");
+const { getBookingFeePence, MIN_FACE_PENCE } = require("../services/tierResolver.service");
 
 /**
  * Validate ticket type ID
@@ -135,8 +136,22 @@ const createTicketType = async (req, res) => {
       return fail(res, req, 400, "VALIDATION_ERROR", "Name must be less than 100 characters");
     }
 
-    if (!Number.isInteger(priceAmount) || priceAmount < 0) {
-      return fail(res, req, 400, "VALIDATION_ERROR", "Price must be a non-negative integer");
+    if (!Number.isInteger(priceAmount) || priceAmount < MIN_FACE_PENCE) {
+      return fail(
+        res,
+        req,
+        400,
+        "VALIDATION_ERROR",
+        "Price must be an integer of at least 1 pence (£0.01). Free tickets are not enabled."
+      );
+    }
+
+    // System-calculated booking fee (ignore client-supplied fee)
+    let resolvedBookingFeePence;
+    try {
+      resolvedBookingFeePence = getBookingFeePence(priceAmount / 100);
+    } catch (_) {
+      return fail(res, req, 400, "VALIDATION_ERROR", "Could not resolve booking fee for this price");
     }
 
     if (!Number.isInteger(perOrderLimit) || perOrderLimit < 1 || perOrderLimit > 100) {
@@ -212,7 +227,7 @@ const createTicketType = async (req, res) => {
         RETURNING id`,
         [
           eventIdNum, name.trim(), description, currency, priceAmount,
-          bookingFeeAmount, salesStartAt, salesEndAt, capacityTotal,
+          resolvedBookingFeePence, salesStartAt, salesEndAt, capacityTotal,
           perOrderLimit, visibility, status, sortOrder, access_mode, reveal_rule,
           on_demand_start_at, on_demand_end_at
         ]
@@ -245,8 +260,32 @@ const createTicketType = async (req, res) => {
 const updateTicketType = async (req, res) => {
   try {
     const { ticketTypeId } = req.params;
-    const updates = req.body;
+    const body = req.body || {};
     const ticketTypeIdNum = validateTicketTypeId(ticketTypeId);
+
+    // Normalize camelCase FE payloads to DB snake_case
+    const updates = { ...body };
+    if (body.priceAmount !== undefined && body.price_amount === undefined) {
+      updates.price_amount = body.priceAmount;
+    }
+    if (body.bookingFeeAmount !== undefined && body.booking_fee_amount === undefined) {
+      updates.booking_fee_amount = body.bookingFeeAmount;
+    }
+    if (body.capacityTotal !== undefined && body.capacity_total === undefined) {
+      updates.capacity_total = body.capacityTotal;
+    }
+    if (body.perOrderLimit !== undefined && body.per_order_limit === undefined) {
+      updates.per_order_limit = body.perOrderLimit;
+    }
+    if (body.salesStartAt !== undefined && body.sales_start_at === undefined) {
+      updates.sales_start_at = body.salesStartAt;
+    }
+    if (body.salesEndAt !== undefined && body.sales_end_at === undefined) {
+      updates.sales_end_at = body.salesEndAt;
+    }
+    if (body.sortOrder !== undefined && body.sort_order === undefined) {
+      updates.sort_order = body.sortOrder;
+    }
 
     const allowedFields = [
       "name", "description", "price_amount", "booking_fee_amount",
@@ -259,7 +298,7 @@ const updateTicketType = async (req, res) => {
     const queryParams = [];
     let paramCount = 0;
 
-    if (updates.priceAmount !== undefined || updates.bookingFeeAmount !== undefined) {
+    if (updates.price_amount !== undefined || updates.booking_fee_amount !== undefined) {
       const checkResult = await pool.query(
         "SELECT qty_sold FROM ticket_types WHERE id = $1",
         [ticketTypeIdNum]
@@ -274,17 +313,30 @@ const updateTicketType = async (req, res) => {
       }
     }
 
+    if (updates.price_amount !== undefined) {
+      if (!Number.isInteger(updates.price_amount) || updates.price_amount < MIN_FACE_PENCE) {
+        return fail(
+          res,
+          req,
+          400,
+          "VALIDATION_ERROR",
+          "Price must be an integer of at least 1 pence (£0.01)"
+        );
+      }
+      try {
+        updates.booking_fee_amount = getBookingFeePence(updates.price_amount / 100);
+      } catch (_) {
+        return fail(res, req, 400, "VALIDATION_ERROR", "Could not resolve booking fee for this price");
+      }
+    }
+
     for (const field in updates) {
       if (allowedFields.includes(field)) {
         paramCount++;
         let value = updates[field];
-        let dbField = field.replace(/([A-Z])/g, "_$1").toLowerCase();
+        let dbField = field;
 
-        if (field === "priceAmount" && (!Number.isInteger(value) || value < 0)) {
-          return fail(res, req, 400, "VALIDATION_ERROR", "Price must be a non-negative integer");
-        }
-
-        if (field === "capacityTotal" && value !== null && value !== undefined) {
+        if (field === "capacity_total" && value !== null && value !== undefined) {
           if (!Number.isInteger(value) || value < 1) {
             return fail(res, req, 400, "VALIDATION_ERROR", "Capacity must be a positive integer");
           }
@@ -299,7 +351,7 @@ const updateTicketType = async (req, res) => {
           }
         }
 
-        if (field === "perOrderLimit" && (!Number.isInteger(value) || value < 1 || value > 100)) {
+        if (field === "per_order_limit" && (!Number.isInteger(value) || value < 1 || value > 100)) {
           return fail(res, req, 400, "VALIDATION_ERROR", "Per order limit must be between 1 and 100");
         }
 

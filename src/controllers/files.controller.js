@@ -14,8 +14,9 @@ async function uploadAvatar(req, res) {
       });
     }
 
-    // Construct the URL for the uploaded file
-    const avatarUrl = `${process.env.BACKEND_URL}/uploads/${req.file.filename}`;
+    // Store path-relative URL so FE can resolve against current API host
+    // (avoids broken images when BACKEND_URL was a stale LAN IP).
+    const avatarUrl = `/uploads/${req.file.filename}`;
     console.log("Avatar URL:", avatarUrl);
 
 
@@ -63,7 +64,7 @@ async function uploadDocument(req, res) {
       });
     }
 
-    const docUrl = `${process.env.BACKEND_URL || ""}/uploads/${req.file.filename}`;
+    const docUrl = `/uploads/${req.file.filename}`;
 
     return res.json({
       error: false,

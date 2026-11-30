@@ -25,8 +25,8 @@ const SUCCESS_MESSAGES = {
   "GET /api/auth/referrals/validate/:token": "Invitation verified successfully.",
   "POST /api/auth/promoter/register": "Your Promoter account has been created. Welcome aboard!",
   "POST /api/auth/king/register": "King's Account created successfully.",
-  "POST /api/auth/king/otp/send": "A verification code has been sent to your email.",
-  "POST /api/auth/king/otp/verify": "Verification successful. You are now logged in.",
+  "POST /api/auth/king/otp/send": "King login OTP is disabled. Use email and password.",
+  "POST /api/auth/king/otp/verify": "King login OTP is disabled. Use email and password.",
   "POST /api/v1/auth/change-password": "Your password has been changed. Other devices have been signed out.",
 
   // ---------- Admin and King's Account ----------

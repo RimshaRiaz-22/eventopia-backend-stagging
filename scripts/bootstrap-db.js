@@ -28,6 +28,10 @@ const FILES = [
   path.join(ROOT, "migrations", "003_add_pending_approval_event_status.sql"),
   path.join(ROOT, "migrations", "004_add_active_event_status.sql"),
   path.join(ROOT, "migrations", "005_promoter_credit_wallets.sql"),
+  path.join(ROOT, "migrations", "008_promoter_invites_king_only.sql"),
+  path.join(ROOT, "migrations", "009_escrow_payouts.sql"),
+  path.join(ROOT, "migrations", "010_named_referrer_attribution.sql"),
+  path.join(ROOT, "migrations", "011_refund_processor_fields.sql"),
 ];
 
 async function main() {

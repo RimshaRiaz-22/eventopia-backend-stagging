@@ -84,13 +84,19 @@ async function expireReservations() {
         [orderIds]
       );
 
-      // Update orders to expired
+      // Update unpaid pending orders (create uses status payment_pending)
       await client.query(
         `UPDATE orders
-         SET status = 'EXPIRED',
+         SET status = 'expired',
+             payment_status = CASE
+               WHEN payment_status = 'paid' THEN payment_status
+               ELSE 'failed'
+             END,
              updated_at = NOW()
          WHERE id = ANY($1::bigint[])
-         AND status = 'PENDING'`,
+         AND confirmed_at IS NULL
+         AND status IN ('payment_pending', 'pending', 'PENDING')
+         AND COALESCE(payment_status, 'unpaid') NOT IN ('paid')`,
         [orderIds]
       );
 
@@ -237,11 +243,10 @@ function initScheduler() {
     await completePastEvents();
   });
 
-  // Run every 5 minutes - expire reservations
-  cron.schedule("*/5 * * * *", async () => {
-    console.log("Running reservation expiry job...");
-    await expireReservations();
-  });
+  // Skipped: expireReservations every 5 min was waking Neon (TLS ECONNRESET) and
+  // hammering the DB while idle. Capacity already ignores holds past expires_at
+  // (expires_at > NOW()), so status cleanup is optional — call expireReservations()
+  // manually if needed later.
 
   // Run daily at midnight - expire vouchers
   cron.schedule("0 0 * * *", async () => {
@@ -260,7 +265,9 @@ function initScheduler() {
     await expirePromoterReferralWindows();
   });
 
-  console.log("Event completion, reservation expiry, voucher expiry, reminder, and referral window scheduler initialized");
+  console.log(
+    "Scheduler initialized (event completion hourly; voucher/referral daily). Reservation expiry cron disabled."
+  );
 }
 
 module.exports = {

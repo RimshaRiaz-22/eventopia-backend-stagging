@@ -1,8 +1,7 @@
 const { randomBytes } = require("crypto");
 const pool = require("../db");
 const { countSettledTicketsForPromoter } = require("./settledTicket.service");
-
-const UNLOCK_THRESHOLD = 575;
+const { UNLOCK_THRESHOLD, SERVICE_FEE_RATE } = require("../config/credit.config");
 
 function generateWalletId() {
   return `wlt_${randomBytes(12).toString("hex")}`;
@@ -23,9 +22,9 @@ async function insertPromoterCreditWallet(client, promoterUserId) {
   const walletId = generateWalletId();
   const result = await client.query(
     `INSERT INTO promoter_credit_wallets (wallet_id, promoter_id, status, ticket_count, service_fee_rate)
-     VALUES ($1, $2, 'LOCKED', 0, 0.10)
+     VALUES ($1, $2, 'LOCKED', 0, $3)
      RETURNING *`,
-    [walletId, promoterUserId]
+    [walletId, promoterUserId, SERVICE_FEE_RATE]
   );
   return result.rows[0];
 }

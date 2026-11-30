@@ -23,7 +23,7 @@ const SETTLED_TICKET_CONDITIONS = `
 
 /**
  * Count settled, non-refunded tickets for all events owned by a promoter (users.id).
- * Used for credit wallet unlock threshold (575 settled tickets).
+ * Used for credit wallet unlock threshold (UNLOCK_THRESHOLD settled tickets; provisional 225).
  * @param {number} promoterUserId - events.promoter_id
  * @returns {Promise<number>}
  */

@@ -66,7 +66,9 @@ const APPLICATION_COMMENT_SQL = `CASE WHEN pa.account_status = 'rejected' THEN p
         ORDER BY a.id DESC LIMIT 1) END`;
 
 const PROMOTER_SELECT = `
-  u.id, u.user_no, u.email, u.name, u.phone, u.avatar_url, u.status, u.account_status, u.role,
+  u.id, u.user_no, u.email, u.name, u.phone,
+  COALESCE(NULLIF(u.avatar_url, ''), pa.avatar_url) AS avatar_url,
+  u.status, u.account_status, u.role,
   u.email_status, u.created_at, (u.password_hash IS NULL) AS invite_pending,
   pa.id AS application_id, pa.territory_name,
   ${APPLICATION_STATUS_SQL} AS application_status,
@@ -357,7 +359,28 @@ async function updatePromoter(req, res) {
     };
 
     await runUpdate("users", userChanges, "id");
-    await runUpdate("promoter_applications", applicationChanges, "user_id");
+
+    if (Object.keys(applicationChanges).length > 0) {
+      const existingApp = await pool.query(
+        `SELECT id FROM promoter_applications WHERE user_id = $1 LIMIT 1`,
+        [promoterId]
+      );
+      if (existingApp.rowCount === 0) {
+        await pool.query(
+          `INSERT INTO promoter_applications (
+             user_id, territory_name, avatar_url, account_status,
+             agreed_to_terms, agreed_to_promoter_agreement, agreed_to_activation_fee_terms
+           ) VALUES ($1, $2, $3, COALESCE((SELECT account_status FROM users WHERE id = $1), 'active'), true, true, false)`,
+          [
+            promoterId,
+            applicationChanges.territory_name ?? null,
+            applicationChanges.avatar_url ?? null,
+          ]
+        );
+      } else {
+        await runUpdate("promoter_applications", applicationChanges, "user_id");
+      }
+    }
 
     await logPromoterAction({
       adminId: req.user.id,
@@ -369,13 +392,30 @@ async function updatePromoter(req, res) {
     });
 
     const result = await pool.query(
-      `SELECT u.id, u.email, u.name, u.phone, u.avatar_url, pa.territory_name
+      `SELECT u.id, u.email, u.name, u.phone,
+              COALESCE(NULLIF(u.avatar_url, ''), pa.avatar_url) AS avatar_url,
+              pa.territory_name
        FROM users u
        LEFT JOIN promoter_applications pa ON pa.user_id = u.id
        WHERE u.id = $1`,
       [promoterId]
     );
-    return ok(res, req, { promoter: result.rows[0] }, "Promoter details have been updated successfully.");
+    const row = result.rows[0] || {};
+    return ok(
+      res,
+      req,
+      {
+        promoter: {
+          id: row.id,
+          email: row.email,
+          name: row.name,
+          phone: row.phone,
+          avatarUrl: row.avatar_url,
+          territoryName: row.territory_name,
+        },
+      },
+      "Promoter details have been updated successfully."
+    );
   } catch (err) {
     console.error("Update Promoter error:", err);
     return fail(res, req, 500, "INTERNAL_ERROR", "We could not update this Promoter. Please try again.");

@@ -242,9 +242,37 @@ async function getPromoterReferrals(promoterId, options = {}) {
   };
 }
 
+async function getReferralCapsForPromoter(promoterId) {
+  const ownSettledTickets = await countSettledTicketsForPromoter(promoterId);
+  const hasOwn575 = ownSettledTickets >= OWN_THRESHOLD;
+  const activeCap = hasOwn575 ? LIFETIME_CAP_TOTAL : ACTIVE_CAP_BEFORE_OWN_575;
+  const lifetimeCap = hasOwn575 ? LIFETIME_CAP_TOTAL : ACTIVE_CAP_BEFORE_OWN_575;
+
+  const [activeCountRes, lifetimeCountRes] = await Promise.all([
+    pool.query(
+      `SELECT COUNT(*)::int AS c
+       FROM promoter_referrals
+       WHERE referrer_id = $1 AND status = 'active'`,
+      [promoterId]
+    ),
+    pool.query(
+      `SELECT COUNT(*)::int AS c
+       FROM promoter_referrals
+       WHERE referrer_id = $1
+         AND status IN ('active', 'success', 'expired', 'payout_pending', 'paid')`,
+      [promoterId]
+    ),
+  ]);
+
+  return {
+    active: { used: activeCountRes.rows[0]?.c || 0, max: activeCap },
+    lifetime: { used: lifetimeCountRes.rows[0]?.c || 0, max: lifetimeCap },
+  };
+}
+
 async function getLatestShareableReferralLink(promoterId) {
   const result = await pool.query(
-    `SELECT id, referral_link_token, status, created_at
+    `SELECT id, referral_link_token, status, payout_amount, created_at
      FROM promoter_referrals
      WHERE referrer_id = $1
        AND status = 'link_issued'
@@ -259,11 +287,17 @@ async function getLatestShareableReferralLink(promoterId) {
 async function ensureShareableReferralLinkForPromoter(promoterId) {
   const existing = await getLatestShareableReferralLink(promoterId);
   if (existing) {
+    const payoutAmountPence = Number(existing.payout_amount || REFERRAL_PAYOUT_PENCE);
+    const caps = await getReferralCapsForPromoter(promoterId);
     return {
       referralId: existing.id,
       token: existing.referral_link_token,
       status: existing.status,
+      payoutAmountPence,
+      payoutAmountGbp: Number((payoutAmountPence / 100).toFixed(2)),
+      windowDays: REFERRAL_WINDOW_DAYS,
       referralLink: buildPromoterReferralUrl(existing.referral_link_token),
+      caps,
       createdAt: existing.created_at,
       source: "existing",
     };
@@ -274,6 +308,41 @@ async function ensureShareableReferralLinkForPromoter(promoterId) {
     ...created,
     source: "created",
   };
+}
+
+async function upsertUserAttributionReferral(client, {
+  userId,
+  referralCode = null,
+  signedUpViaReferral = false,
+  namedReferrer = null,
+  howHeard = null,
+  referrerUserId = null,
+}) {
+  const updated = await client.query(
+    `UPDATE user_attributions
+     SET referral_code = COALESCE($2, referral_code),
+         signed_up_via_referral = COALESCE($3, signed_up_via_referral),
+         named_referrer = COALESCE($4, named_referrer),
+         how_heard = COALESCE($5, how_heard),
+         referrer_user_id = COALESCE($6, referrer_user_id)
+     WHERE user_id = $1`,
+    [userId, referralCode, signedUpViaReferral, namedReferrer, howHeard, referrerUserId]
+  );
+  if (updated.rowCount > 0) return;
+
+  await client.query(
+    `INSERT INTO user_attributions
+      (user_id, referral_code, signed_up_via_referral, named_referrer, how_heard, referrer_user_id)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      userId,
+      referralCode,
+      Boolean(signedUpViaReferral),
+      namedReferrer,
+      howHeard,
+      referrerUserId,
+    ]
+  );
 }
 
 async function claimReferralOnRegister({ token, referredUserId }) {
@@ -340,23 +409,183 @@ async function claimReferralOnRegister({ token, referredUserId }) {
       [referral.id, referredUserId]
     );
 
-    const updatedAttr = await client.query(
-      `UPDATE user_attributions
-       SET referral_code = $2,
-           signed_up_via_referral = TRUE
-       WHERE user_id = $1`,
-      [referredUserId, token]
-    );
-    if (updatedAttr.rowCount === 0) {
-      await client.query(
-        `INSERT INTO user_attributions (user_id, referral_code, signed_up_via_referral)
-         VALUES ($1, $2, TRUE)`,
-        [referredUserId, token]
-      );
-    }
+    await upsertUserAttributionReferral(client, {
+      userId: referredUserId,
+      referralCode: token,
+      signedUpViaReferral: true,
+      referrerUserId: referral.referrer_id,
+    });
 
     await client.query("COMMIT");
     return activated.rows[0];
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (_) {}
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * When signup has no referral_token: store free-text named referrer / how-heard,
+ * and if the name/email matches an active promoter, attribute them on promoter_referrals.
+ * Soft path: never blocks registration if match/cap fails.
+ */
+async function attributeNamedReferrer({
+  referredUserId,
+  namedReferrer,
+  howHeard,
+}) {
+  const label = typeof namedReferrer === "string" ? namedReferrer.trim() : "";
+  const heard = typeof howHeard === "string" ? howHeard.trim() : "";
+  if (!label && !heard) {
+    return { attributed: false, reason: "empty" };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    await upsertUserAttributionReferral(client, {
+      userId: referredUserId,
+      namedReferrer: label || null,
+      howHeard: heard || null,
+    });
+
+    if (!label) {
+      await client.query("COMMIT");
+      return { attributed: false, reason: "no_named_referrer", stored: true };
+    }
+
+    const already = await client.query(
+      `SELECT id FROM promoter_referrals WHERE referred_id = $1 LIMIT 1`,
+      [referredUserId]
+    );
+    if (already.rowCount > 0) {
+      await client.query("COMMIT");
+      return { attributed: false, reason: "already_attributed", stored: true };
+    }
+
+    let referrer = null;
+    if (label.includes("@")) {
+      const byEmail = await client.query(
+        `SELECT id, email, name
+         FROM users
+         WHERE lower(email) = lower($1)
+           AND role = 'promoter'
+           AND COALESCE(account_status, 'active') = 'active'
+         LIMIT 1`,
+        [label]
+      );
+      referrer = byEmail.rows[0] || null;
+    }
+    if (!referrer) {
+      const byName = await client.query(
+        `SELECT id, email, name
+         FROM users
+         WHERE lower(name) = lower($1)
+           AND role = 'promoter'
+           AND COALESCE(account_status, 'active') = 'active'
+         LIMIT 1`,
+        [label]
+      );
+      referrer = byName.rows[0] || null;
+    }
+
+    if (!referrer) {
+      await client.query("COMMIT");
+      return { attributed: false, reason: "not_found", stored: true };
+    }
+
+    if (String(referrer.id) === String(referredUserId)) {
+      await client.query("COMMIT");
+      return { attributed: false, reason: "self", stored: true };
+    }
+
+    const caps = await getReferralCapsForPromoter(referrer.id);
+    if (caps.active.used >= caps.active.max || caps.lifetime.used >= caps.lifetime.max) {
+      await upsertUserAttributionReferral(client, {
+        userId: referredUserId,
+        namedReferrer: label,
+        howHeard: heard || null,
+        referrerUserId: referrer.id,
+      });
+      await client.query("COMMIT");
+      return { attributed: false, reason: "cap_reached", stored: true, referrerId: referrer.id };
+    }
+
+    await ensureUkReferralPool(client);
+    const poolRes = await client.query(
+      `SELECT pool_remaining FROM territory_referral_pool WHERE territory_code = 'UK' LIMIT 1`
+    );
+    if (Number(poolRes.rows[0]?.pool_remaining || 0) < REFERRAL_PAYOUT_PENCE) {
+      await upsertUserAttributionReferral(client, {
+        userId: referredUserId,
+        namedReferrer: label,
+        howHeard: heard || null,
+        referrerUserId: referrer.id,
+      });
+      await client.query("COMMIT");
+      return { attributed: false, reason: "pool_exhausted", stored: true, referrerId: referrer.id };
+    }
+
+    // Prefer claiming an unused share link; otherwise create an active row.
+    const unused = await client.query(
+      `SELECT id, referral_link_token
+       FROM promoter_referrals
+       WHERE referrer_id = $1
+         AND status = 'link_issued'
+         AND referred_id IS NULL
+       ORDER BY created_at DESC
+       LIMIT 1
+       FOR UPDATE`,
+      [referrer.id]
+    );
+
+    let activated;
+    let tokenUsed;
+    if (unused.rowCount > 0) {
+      tokenUsed = unused.rows[0].referral_link_token;
+      activated = await client.query(
+        `UPDATE promoter_referrals
+         SET referred_id = $2,
+             start_date = NOW(),
+             expiry_date = NOW() + INTERVAL '90 days',
+             status = 'active',
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, referrer_id, referred_id, start_date, expiry_date, status`,
+        [unused.rows[0].id, referredUserId]
+      );
+    } else {
+      tokenUsed = generateReferralToken();
+      activated = await client.query(
+        `INSERT INTO promoter_referrals
+          (referrer_id, referred_id, territory_code, referral_link_token, status,
+           payout_amount, start_date, expiry_date, created_at, updated_at)
+         VALUES ($1, $2, 'UK', $3, 'active', $4, NOW(), NOW() + INTERVAL '90 days', NOW(), NOW())
+         RETURNING id, referrer_id, referred_id, start_date, expiry_date, status`,
+        [referrer.id, referredUserId, tokenUsed, REFERRAL_PAYOUT_PENCE]
+      );
+    }
+
+    await upsertUserAttributionReferral(client, {
+      userId: referredUserId,
+      referralCode: tokenUsed,
+      signedUpViaReferral: true,
+      namedReferrer: label,
+      howHeard: heard || null,
+      referrerUserId: referrer.id,
+    });
+
+    await client.query("COMMIT");
+    return {
+      attributed: true,
+      referral: activated.rows[0],
+      referrerId: referrer.id,
+    };
   } catch (err) {
     try {
       await client.query("ROLLBACK");
@@ -570,6 +799,7 @@ module.exports = {
   getPromoterReferrals,
   ensureShareableReferralLinkForPromoter,
   claimReferralOnRegister,
+  attributeNamedReferrer,
   getActiveReferralByReferredPromoter,
   applyReferralTicketProgress,
   expireActivePromoterReferrals,

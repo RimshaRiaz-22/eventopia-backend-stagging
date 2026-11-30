@@ -2,6 +2,67 @@ const pool = require("../db");
 const { validateAccessToken, SESSION_EXPIRED_CODE } = require("../services/session.service");
 const { fail } = require("../utils/standardResponse");
 
+/**
+ * Optional auth: attach req.user when a valid Bearer token is present.
+ * Never fails the request for missing/invalid tokens (used by public routes
+ * that unlock extra access for signed-in buyers, e.g. completed event detail).
+ */
+async function optionalAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) return next();
+
+    const parts = authHeader.split(" ");
+    if (parts.length !== 2 || parts[0] !== "Bearer" || !parts[1]) {
+      return next();
+    }
+
+    const sessionInfo = await validateAccessToken(parts[1]);
+    const userResult = await pool.query(
+      `SELECT u.* FROM users u WHERE u.id = $1`,
+      [sessionInfo.userId]
+    );
+    if (userResult.rowCount === 0) return next();
+
+    const user = userResult.rows[0];
+    const sessionRoles = sessionInfo.roles || [];
+    const userRoles =
+      sessionRoles.filter((role) => role !== null && role !== undefined) ||
+      (user.role ? [user.role] : []);
+
+    let promoterId = null;
+    if (userRoles.includes("promoter")) {
+      const profileResult = await pool.query(
+        "SELECT id FROM promoter_profiles WHERE user_id = $1",
+        [user.id]
+      );
+      if (profileResult.rowCount > 0) {
+        promoterId = profileResult.rows[0].id;
+      }
+    }
+
+    req.user = {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      city: user.city,
+      avatar_url: user.avatar_url,
+      status: user.status,
+      role: user.role,
+      account_status: user.account_status,
+      roles_version: user.roles_version || 1,
+      promoter_id: promoterId,
+      created_at: user.created_at,
+      updated_at: user.updated_at,
+    };
+    req.userRoles = userRoles;
+    req.sessionId = sessionInfo.sessionId;
+    return next();
+  } catch (_) {
+    return next();
+  }
+}
+
 async function requireAuth(req, res, next) {
   try {
     // 1. Require Authorization header
@@ -375,6 +436,7 @@ async function requireTicketOwnership(req, res, next) {
 
 module.exports = {
   requireAuth,
+  optionalAuth,
   requireRole,
   requireAdmin,
   requireFounderOrAdmin,

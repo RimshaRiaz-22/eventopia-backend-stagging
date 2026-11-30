@@ -31,3 +31,7 @@ AUTH_API_REFERENCE.md
 EVENT_MODULE.md
 EVENT_MODULE_APIS.md
 doc_env.md
+
+# No markdown on staging push
+*.md
+.env

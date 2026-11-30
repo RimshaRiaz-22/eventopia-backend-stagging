@@ -678,6 +678,8 @@ CREATE TABLE IF NOT EXISTS promoter_applications (
   agreed_to_activation_fee_terms BOOLEAN NOT NULL DEFAULT FALSE,
   account_status TEXT NOT NULL DEFAULT 'pending',
   territory_name TEXT,
+  named_referrer TEXT,
+  how_heard TEXT,
   reviewed_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
   reviewed_at TIMESTAMP,
   rejection_reason TEXT,
@@ -900,6 +902,9 @@ CREATE TABLE IF NOT EXISTS refund_cases (
   approved_at TIMESTAMPTZ,
   executed_at TIMESTAMPTZ,
   admin_notes TEXT,
+  processor_status TEXT,
+  processor_refund_id TEXT,
+  processor_error TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -1116,12 +1121,16 @@ CREATE TABLE IF NOT EXISTS user_attributions (
   guru_id BIGINT REFERENCES users(id),
   referral_code TEXT,
   signed_up_via_referral BOOLEAN DEFAULT FALSE,
+  named_referrer TEXT,
+  how_heard TEXT,
+  referrer_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMP DEFAULT NOW(),
   UNIQUE (user_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_user_attributions_guru ON user_attributions(guru_id);
 CREATE INDEX IF NOT EXISTS idx_user_attributions_user ON user_attributions(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_attributions_referrer_user ON user_attributions(referrer_user_id);
 
 /* ================================
    Promoter -> Promoter Referrals (Flow 1)

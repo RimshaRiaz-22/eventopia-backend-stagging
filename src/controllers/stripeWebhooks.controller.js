@@ -38,6 +38,8 @@ async function handleStripeOrdersWebhook(req, res) {
   try {
     if (event.type === "checkout.session.completed") {
       await handleCheckoutSessionCompleted(event);
+    } else if (event.type === "checkout.session.expired") {
+      await handleCheckoutSessionExpired(event);
     } else if (event.type === "payment_intent.succeeded") {
       await handlePaymentIntentSucceeded(event);
     } else if (event.type === "payment_intent.payment_failed") {
@@ -199,6 +201,76 @@ async function handlePaymentIntentSucceeded(event) {
   }
 }
 
+async function releaseUnpaidOrderHold(client, orderId, { paymentIntentId = null } = {}) {
+  const ordRes = await client.query(
+    `SELECT id, payment_intent_id, payment_provider, payment_status, confirmed_at, status
+     FROM orders WHERE id = $1 FOR UPDATE`,
+    [orderId]
+  );
+  if (ordRes.rowCount === 0) return false;
+  const row = ordRes.rows[0];
+  if (row.payment_status === "paid" || row.confirmed_at) return false;
+  if (
+    paymentIntentId &&
+    row.payment_provider === "stripe" &&
+    row.payment_intent_id &&
+    row.payment_intent_id !== paymentIntentId
+  ) {
+    return false;
+  }
+
+  await client.query(
+    `UPDATE inventory_reservations SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1 AND status = 'active'`,
+    [orderId]
+  );
+  await client.query(
+    `UPDATE orders
+     SET payment_status = 'failed',
+         status = CASE WHEN status IN ('payment_pending', 'pending', 'PENDING') THEN 'expired' ELSE status END,
+         updated_at = NOW()
+     WHERE id = $1`,
+    [orderId]
+  );
+  return true;
+}
+
+async function handleCheckoutSessionExpired(event) {
+  const session = event.data.object;
+  const orderIdRaw = session.metadata?.orderId;
+  const orderId = orderIdRaw != null ? parseInt(orderIdRaw, 10) : NaN;
+  if (!orderId || Number.isNaN(orderId)) {
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const ins = await client.query(
+      `INSERT INTO webhook_events (provider, event_id, event_type) VALUES ($1, $2, $3)
+       ON CONFLICT (provider, event_id) DO NOTHING
+       RETURNING id`,
+      ["stripe", event.id, event.type]
+    );
+    if (ins.rowCount === 0) {
+      await client.query("COMMIT");
+      return;
+    }
+
+    await releaseUnpaidOrderHold(client, orderId);
+    await client.query("COMMIT");
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (_) {
+      /* ignore */
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 async function handlePaymentIntentFailed(event) {
   const pi = event.data.object;
   const orderIdRaw = pi.metadata?.orderId;
@@ -222,34 +294,7 @@ async function handlePaymentIntentFailed(event) {
       return;
     }
 
-    const ordRes = await client.query(
-      `SELECT id, payment_intent_id, payment_provider, payment_status, confirmed_at
-       FROM orders WHERE id = $1 FOR UPDATE`,
-      [orderId]
-    );
-    if (ordRes.rowCount === 0) {
-      await client.query("ROLLBACK");
-      return;
-    }
-    const row = ordRes.rows[0];
-    if (row.payment_status === "paid" || row.confirmed_at) {
-      await client.query("COMMIT");
-      return;
-    }
-    if (row.payment_provider === "stripe" && row.payment_intent_id && row.payment_intent_id !== pi.id) {
-      await client.query("ROLLBACK");
-      return;
-    }
-
-    await client.query(
-      `UPDATE inventory_reservations SET status = 'cancelled' WHERE order_id = $1`,
-      [orderId]
-    );
-    await client.query(
-      `UPDATE orders SET payment_status = 'failed', updated_at = NOW() WHERE id = $1`,
-      [orderId]
-    );
-
+    await releaseUnpaidOrderHold(client, orderId, { paymentIntentId: pi.id });
     await client.query("COMMIT");
   } catch (err) {
     try {
