@@ -14,6 +14,25 @@ const cookieParser = require("cookie-parser");
 const app = express();
 const { initScheduler } = require("./services/scheduler.service");
 
+// CORS must run before any redirect-prone middleware so browser
+// preflight (OPTIONS) gets 204 + ACAO headers, not a redirect.
+const corsOptions = {
+  origin: true,
+  methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "X-Requested-With",
+    "Accept",
+    "Origin",
+  ],
+  credentials: true,
+  optionsSuccessStatus: 204,
+  maxAge: 86400,
+};
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
+
 // Stripe webhooks need the raw body for signature verification (must be before express.json()).
 app.post(
   "/api/webhooks/stripe",
@@ -31,8 +50,6 @@ app.use(trackEventView);
 
 /////donr wuth updates
 // adding coments for esting?
-
-app.use(cors());
 
 // Serve uploaded images
 app.use("/uploads", express.static(path.join(__dirname, "..", "uploads")));
