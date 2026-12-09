@@ -44,6 +44,17 @@ const cancelOrderLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+/** Public Stripe return confirm — IP limited (no auth). */
+const checkoutCompleteLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  keyGenerator: (req) => req.ip,
+  message: (req, res) =>
+    fail(res, req, 429, "RATE_LIMIT", "Too many checkout complete attempts, please try again later"),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 module.exports = {
   createEventLimiter,
   updateEventLimiter,
@@ -51,4 +62,5 @@ module.exports = {
   createOrderLimiter,
   updateTicketTypeLimiter,
   cancelOrderLimiter,
+  checkoutCompleteLimiter,
 };

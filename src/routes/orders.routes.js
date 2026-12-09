@@ -5,11 +5,15 @@ const express = require("express");
 const router = express.Router();
 
 const { requireAuth, requireRole } = require("../middlewares/auth.middleware");
-const { createOrderLimiter } = require("../middlewares/rateLimiter.middleware");
+const {
+  createOrderLimiter,
+  checkoutCompleteLimiter,
+} = require("../middlewares/rateLimiter.middleware");
 
 const {
   createOrder,
   confirmOrder,
+  completeCheckoutPublic,
   getBuyerTickets,
   getBuyerCancelledEventTickets,
   submitBuyerRefund,
@@ -29,6 +33,17 @@ router.post(
   requireRole("buyer", "promoter"),
   createOrderLimiter,
   createOrder
+);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PUBLIC — POST /api/orders/checkout/complete
+// Stripe app/web return: order_id + session_id verified with Stripe (no Bearer)
+// Must be registered before /:id/confirm so "checkout" is not parsed as an id
+// ─────────────────────────────────────────────────────────────────────────────
+router.post(
+  "/checkout/complete",
+  checkoutCompleteLimiter,
+  completeCheckoutPublic
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
