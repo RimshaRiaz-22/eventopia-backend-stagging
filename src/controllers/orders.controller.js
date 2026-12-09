@@ -243,7 +243,7 @@ const createOrder = async (req, res) => {
         try {
           const frontendBase = process.env.FRONTEND_URL || "http://localhost:5173";
           const successUrl = `${frontendBase.replace(/\/$/, "")}/checkout/success?order_id=${existing.id}&session_id={CHECKOUT_SESSION_ID}`;
-          const cancelUrl = `${frontendBase.replace(/\/$/, "")}/checkout/cancel?order_id=${existing.id}`;
+          const cancelUrl = `${frontendBase.replace(/\/$/, "")}/checkout/cancel?order_id=${existing.id}&session_id={CHECKOUT_SESSION_ID}`;
           const { id: sessionId, url: checkoutUrl, payment_intent: piId } = await createCheckoutSessionForOrder({
             orderId: existing.id,
             totalAmountPence: Number(existing.total_amount),
@@ -465,7 +465,7 @@ const createOrder = async (req, res) => {
       try {
         const frontendBase = process.env.FRONTEND_URL || "http://localhost:5173";
         const successUrl = `${frontendBase.replace(/\/$/, "")}/checkout/success?order_id=${orderId}&session_id={CHECKOUT_SESSION_ID}`;
-        const cancelUrl = `${frontendBase.replace(/\/$/, "")}/checkout/cancel?order_id=${orderId}`;
+        const cancelUrl = `${frontendBase.replace(/\/$/, "")}/checkout/cancel?order_id=${orderId}&session_id={CHECKOUT_SESSION_ID}`;
         const { id: sessionId, url: checkoutUrl, payment_intent: piId } = await createCheckoutSessionForOrder({
           orderId,
           totalAmountPence: totalTicketPence + totalBookingFeePence,
@@ -961,6 +961,313 @@ const confirmOrder = async (req, res) => {
       ms: Date.now() - startedAt,
     });
     return res.status(500).json({ error: true, message: err.message || "Internal server error", data: null });
+  } finally {
+    client.release();
+  }
+};
+
+// ─────────────────────────────────────────────
+// PUBLIC — POST /orders/checkout/complete
+// Stripe return (app/web) with session_id verification — no Bearer auth
+// ─────────────────────────────────────────────
+
+/**
+ * Completes or releases a Stripe Checkout order using order_id + session_id.
+ * Trust comes from Stripe session retrieval, not the client claim.
+ *
+ * Body:
+ *   order_id         number (required)
+ *   session_id       string cs_... (required)
+ *   payment_status   "success" | "failure" (default "success")
+ */
+const completeCheckoutPublic = async (req, res) => {
+  const client = await pool.connect();
+  const startedAt = Date.now();
+  try {
+    const orderId = parseInt(req.body?.order_id, 10);
+    const sessionId =
+      typeof req.body?.session_id === "string" ? req.body.session_id.trim() : "";
+    const paymentStatus =
+      req.body?.payment_status === "failure" ? "failure" : "success";
+
+    if (Number.isNaN(orderId) || orderId <= 0) {
+      return fail(res, req, 400, "VALIDATION_ERROR", "Invalid order_id");
+    }
+    if (!sessionId || !sessionId.startsWith("cs_")) {
+      return fail(res, req, 400, "VALIDATION_ERROR", "session_id must be a Stripe Checkout Session id");
+    }
+    if (!isStripeConfigured()) {
+      return fail(res, req, 503, "STRIPE_NOT_CONFIGURED", "Stripe is not configured");
+    }
+
+    let session;
+    try {
+      const stripe = getStripe();
+      session = await stripe.checkout.sessions.retrieve(sessionId, {
+        expand: ["payment_intent"],
+      });
+    } catch (sessionErr) {
+      console.error("[completeCheckoutPublic][session-retrieve-failed]", {
+        orderId,
+        sessionId,
+        message: sessionErr?.message,
+      });
+      return fail(
+        res,
+        req,
+        400,
+        "PAYMENT_VERIFICATION_FAILED",
+        sessionErr?.message || "Could not verify Stripe checkout session"
+      );
+    }
+
+    const metaOrderId = session?.metadata?.orderId
+      ? parseInt(session.metadata.orderId, 10)
+      : null;
+    if (!metaOrderId || metaOrderId !== orderId) {
+      return fail(
+        res,
+        req,
+        400,
+        "PAYMENT_VERIFICATION_FAILED",
+        "Checkout session does not match this order"
+      );
+    }
+
+    // ── failure / cancel: release holds ───────────────────────────────────────
+    if (paymentStatus === "failure") {
+      await client.query("BEGIN");
+      const orderResult = await client.query(
+        `SELECT id, status, payment_status, confirmed_at
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE`,
+        [orderId]
+      );
+      if (orderResult.rowCount === 0) {
+        await client.query("ROLLBACK");
+        return fail(res, req, 404, "ORDER_NOT_FOUND", "Order not found");
+      }
+      const order = orderResult.rows[0];
+      const alreadyPaid =
+        order.payment_status === "paid" ||
+        order.payment_status === "PAID" ||
+        order.status === "confirmed" ||
+        !!order.confirmed_at;
+      if (alreadyPaid) {
+        await client.query("ROLLBACK");
+        const completedPayload = await buildCompletedOrderPayload(pool, orderId);
+        return ok(res, req, {
+          order: completedPayload,
+          already_completed: true,
+          payment_status: "success",
+        });
+      }
+      await client.query(
+        `UPDATE inventory_reservations
+         SET status = 'cancelled', updated_at = NOW()
+         WHERE order_id = $1 AND status = 'active'`,
+        [orderId]
+      );
+      await client.query(
+        `UPDATE orders
+         SET payment_status = 'failed', updated_at = NOW()
+         WHERE id = $1 AND confirmed_at IS NULL`,
+        [orderId]
+      );
+      await client.query("COMMIT");
+      console.log("[completeCheckoutPublic:failure-handled]", {
+        orderId,
+        sessionId,
+        ms: Date.now() - startedAt,
+      });
+      return ok(res, req, {
+        order: { id: orderId, status: "failed", payment_status: "failed" },
+        payment_status: "failure",
+        released: true,
+      });
+    }
+
+    // ── success: require paid session ─────────────────────────────────────────
+    if (session.payment_status !== "paid") {
+      return fail(
+        res,
+        req,
+        402,
+        "PAYMENT_PENDING",
+        `Checkout session status: ${session.payment_status || "unknown"}`
+      );
+    }
+
+    const piId =
+      typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : session.payment_intent?.id || null;
+
+    await client.query("BEGIN");
+    let orderResult;
+    try {
+      orderResult = await client.query(
+        `SELECT
+           o.*,
+           e.territory_id,
+           e.promoter_id,
+           e.id AS event_id
+         FROM orders o
+         JOIN events e ON e.id = o.event_id
+         WHERE o.id = $1
+         FOR UPDATE NOWAIT`,
+        [orderId]
+      );
+    } catch (lockErr) {
+      if (lockErr?.code === "55P03") {
+        await client.query("ROLLBACK");
+        // Wait briefly — webhook or another confirm may be in flight
+        await sleep(800);
+        const current = await pool.query(
+          `SELECT id, status, payment_status, confirmed_at FROM orders WHERE id = $1`,
+          [orderId]
+        );
+        if (
+          current.rowCount &&
+          (current.rows[0].payment_status === "paid" ||
+            current.rows[0].status === "confirmed" ||
+            current.rows[0].confirmed_at)
+        ) {
+          const completedPayload = await buildCompletedOrderPayload(pool, orderId);
+          return ok(res, req, {
+            order: completedPayload,
+            already_completed: true,
+            payment_status: "success",
+          });
+        }
+        return fail(
+          res,
+          req,
+          409,
+          "ORDER_NOT_READY",
+          "Payment is still being finalized. Please retry in a moment."
+        );
+      }
+      throw lockErr;
+    }
+
+    if (orderResult.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return fail(res, req, 404, "ORDER_NOT_FOUND", "Order not found");
+    }
+
+    const order = orderResult.rows[0];
+    const alreadyConfirmed =
+      order.payment_status === "paid" ||
+      order.payment_status === "PAID" ||
+      order.status === "confirmed" ||
+      !!order.confirmed_at;
+
+    if (alreadyConfirmed) {
+      await client.query("ROLLBACK");
+      const completedPayload = await buildCompletedOrderPayload(pool, order.id);
+      return ok(res, req, {
+        order: completedPayload,
+        already_completed: true,
+        payment_status: "success",
+      });
+    }
+
+    if (piId && String(piId).startsWith("pi_")) {
+      await client.query(
+        `UPDATE orders
+         SET payment_intent_id = $1, payment_provider = 'stripe', updated_at = NOW()
+         WHERE id = $2`,
+        [piId, order.id]
+      );
+      order.payment_intent_id = piId;
+      order.payment_provider = "stripe";
+    } else if (!order.payment_intent_id) {
+      await client.query("ROLLBACK");
+      return fail(res, req, 402, "PAYMENT_PENDING", "Payment intent is not ready yet");
+    }
+
+    try {
+      await assertPaymentIntentSucceededForOrder(order);
+    } catch (e) {
+      await client.query("ROLLBACK");
+      if (e.code === "PAYMENT_NOT_SUCCEEDED") {
+        return fail(
+          res,
+          req,
+          402,
+          "PAYMENT_PENDING",
+          `Payment status: ${e.stripeStatus || "unknown"}`
+        );
+      }
+      return fail(
+        res,
+        req,
+        400,
+        "PAYMENT_VERIFICATION_FAILED",
+        e.message || "Payment verification failed"
+      );
+    }
+
+    const fulfillResult = await fulfillLockedOrderPaymentSuccess(client, order, orderId);
+    await client.query("COMMIT");
+
+    let escrowEntryCreated = true;
+    if (!fulfillResult.alreadyConfirmed && fulfillResult.qtyByTierLabel) {
+      try {
+        await runPostFulfillmentSideEffects(
+          fulfillResult.order,
+          orderId,
+          fulfillResult.qtyByTierLabel
+        );
+      } catch (sideEffectErr) {
+        escrowEntryCreated = false;
+        console.error("[completeCheckoutPublic:side-effect-error]", {
+          orderId,
+          message: sideEffectErr?.message,
+        });
+      }
+    }
+
+    const eventSummary = await getEventSummaryForOrder(pool, order.event_id);
+    let items = fulfillResult.responseItems || [];
+    if (!items.length) {
+      items = await getOrderTicketItems(pool, order.id);
+    }
+
+    console.log("[completeCheckoutPublic:done]", {
+      orderId,
+      sessionId,
+      ms: Date.now() - startedAt,
+    });
+
+    return ok(res, req, {
+      order: {
+        id: order.id,
+        event_id: order.event_id,
+        status: "completed",
+        event: eventSummary,
+        items,
+      },
+      escrow_entry_created: escrowEntryCreated,
+      confirmation_email_sent: false,
+      payment_status: "success",
+    });
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (_) {}
+    console.error("[completeCheckoutPublic:exception]", {
+      orderId: req.body?.order_id,
+      message: err?.message,
+      ms: Date.now() - startedAt,
+    });
+    return res.status(500).json({
+      error: true,
+      message: err.message || "Internal server error",
+      data: null,
+    });
   } finally {
     client.release();
   }
@@ -1841,6 +2148,7 @@ const scanTicket = async (req, res) => {
 module.exports = {
   createOrder,   // POST /orders
   confirmOrder,  // POST /orders/:id/confirm
+  completeCheckoutPublic, // POST /orders/checkout/complete (public)
   getBuyerTickets, // GET /buyer/tickets
   getBuyerCancelledEventTickets, // GET /buyer/tickets/cancelled-events
   submitBuyerRefund, // POST /buyer/refunds

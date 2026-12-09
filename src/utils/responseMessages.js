@@ -12,6 +12,7 @@ const SUCCESS_MESSAGES = {
   "POST /api/auth/verify-email": "Your email has been verified successfully.",
   "POST /api/auth/forgot-password": "If an account exists with this email, a password reset link has been sent.",
   "POST /api/auth/reset-password": "Your password has been reset successfully. Please log in with your new password.",
+  "POST /api/orders/checkout/complete": "Checkout has been completed.",
   "POST /api/auth/oauth/register": "Your account is ready and you are now signed in.",
   "POST /api/auth/oauth/callback": "You have been signed in successfully.",
   "GET /api/auth/me": "Your profile has been fetched successfully.",
