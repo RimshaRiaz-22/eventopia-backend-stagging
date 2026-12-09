@@ -6,7 +6,7 @@
 "COPY package*.json ./",
 "RUN npm i --force",
 "COPY . .",
-"EXPOSE 3059",
+"EXPOSE 4000",
 "CMD [\"npm\", \"run\", \"dev\"]"
 ],
 "caproverOneClickApp": null
