@@ -664,24 +664,6 @@ function getPasswordResetTemplate(resetToken, userName) {
       background-color: #f0f0f0;
     }
 
-    .token-box {
-      background-color: #f8f9fa;
-      border: 2px dashed #667eea;
-      border-radius: 8px;
-      padding: 20px;
-      margin: 20px 0;
-      text-align: center;
-    }
-
-    .token-code {
-      font-size: 24px;
-      font-weight: bold;
-      color: #667eea;
-      letter-spacing: 5px;
-      font-family: 'Courier New', monospace;
-      word-break: break-all;
-    }
-
     .info-box {
       background-color: #f8f9fa;
       border-left: 4px solid #667eea;
@@ -757,11 +739,6 @@ function getPasswordResetTemplate(resetToken, userName) {
         <h3>Reset Your Password</h3>
         <a href="${resetLink}" class="reset-link">Reset Password</a>
         <p style="color: white; font-size: 14px; margin-top: 15px;">This link will expire in 1 hour</p>
-      </div>
-
-      <div class="token-box">
-        <p style="margin-bottom: 10px; font-weight: bold;">Or copy and paste this token:</p>
-        <div class="token-code">${resetToken}</div>
       </div>
 
       <div class="info-box">
