@@ -138,8 +138,12 @@ async function getPromoterReferrals(promoterId, options = {}) {
   const offset = (page - 1) * limit;
   const search = (options.search || "").trim();
 
+  // "My Referred Promoters" = claimed referrals only.
+  // Exclude unused share-link placeholders (status link_issued, no referred_id).
   const referrerWhere = [
     `pr.referrer_id = $1`,
+    `pr.referred_id IS NOT NULL`,
+    `pr.status <> 'link_issued'`,
   ];
   const referrerParams = [promoterId];
 
@@ -150,7 +154,6 @@ async function getPromoterReferrals(promoterId, options = {}) {
       `(u.name ILIKE $${searchParamIdx}
         OR u.email ILIKE $${searchParamIdx}
         OR pr.status ILIKE $${searchParamIdx}
-        OR pr.referral_link_token ILIKE $${searchParamIdx}
         OR pr.id::text ILIKE $${searchParamIdx})`
     );
   }
