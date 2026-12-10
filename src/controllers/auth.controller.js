@@ -24,6 +24,7 @@ const {
   getUnverifiedBuyerLoginBlock,
   getIncompleteSelfRegisteredPromoterLoginBlock,
 } = require("../services/accountOnboardingStatus.service");
+const { nameFromEmail, resolveUserName } = require("../utils/userDisplayName");
 function isValidEmail(email) {
   return /^(?!\.)(?!.*\.\.)([A-Za-z0-9._%+-]+)@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(email);
 }
@@ -55,6 +56,7 @@ const OTP_ERROR_MESSAGES = {
 
 function mapUserForResponse(user) {
   const { id, user_no, ...rest } = user;
+  const displayName = resolveUserName(user.name, user.email);
 
   return {
     userId: user_no ?? id, // ✅ public small id (falls back if null)
@@ -64,8 +66,31 @@ function mapUserForResponse(user) {
         value,
       ])
     ),
+    name: displayName,
     "user-no": user_no, // optional: keep it if frontend already uses it
   };
+}
+
+/**
+ * Persist email-derived name when profile name was never set (skip account-setup).
+ */
+async function ensureUserHasName(user) {
+  if (!user || (user.name && String(user.name).trim())) return user;
+  const derived = nameFromEmail(user.email);
+  if (!derived) return user;
+  try {
+    const result = await pool.query(
+      `UPDATE users
+       SET name = $1, updated_at = NOW()
+       WHERE id = $2 AND (name IS NULL OR TRIM(name) = '')
+       RETURNING *`,
+      [derived, user.id]
+    );
+    if (result.rowCount > 0) return result.rows[0];
+  } catch (err) {
+    console.warn("[ensureUserHasName]", err.message);
+  }
+  return { ...user, name: derived };
 }
 
 /**
@@ -231,7 +256,7 @@ if (errors.length > 0) {
       "SELECT * FROM users WHERE id = $1",
       [user.id]
     );
-    const updatedUser = updatedUserResult.rows[0];
+    let updatedUser = await ensureUserHasName(updatedUserResult.rows[0]);
 
     const acct = updatedUser.account_status || "active";
     if (updatedUser.role === "promoter" && acct === "active") {
@@ -274,7 +299,7 @@ if (errors.length > 0) {
         accessToken: session.accessToken,
         "expires-at": session.expiresAt,
         emailStatus: "verified",
-        setupRequired: !updatedUser.name,
+        setupRequired: false,
         role: updatedUser.role,
         roles: resolveSessionRoles(updatedUser.role),
         user: {
@@ -314,9 +339,10 @@ async function getMe(req, res) {
       });
     }
 
-    const user = userResult.rows[0];
+    const user = await ensureUserHasName(userResult.rows[0]);
     const role = user.role;
-    const setupRequired = !user.name; // Account setup is required if name is not set
+    // Name is always derived from email when missing — no account-setup gate.
+    const setupRequired = false;
 
     // Get user preferences (city and interests)
     let userPreferences = null;
@@ -722,9 +748,8 @@ async function register(req, res) {
     const accountStatus = isPromoterRequest ? "pending" : "active";
     const emailStatus = "pending";
 
-    // Create user (name/city for buyer; promoters complete their profile in the application)
-    const isBuyerRequest = initialRole === "buyer";
-    const userName = isBuyerRequest && name && typeof name === "string" && name.trim() ? name.trim() : null;
+    // Name from body when provided; otherwise derive from email so account-setup is not required.
+    const userName = resolveUserName(name, email);
     const userCity = city && typeof city === "string" && city.trim() ? city.trim() : null;
     const userResult = await pool.query(
       `
@@ -947,17 +972,18 @@ async function login(req, res) {
           // client go straight to the application form: issue a normal session (same
           // as verifyOtpEmail does for this buyer-role account) instead of a 2nd OTP.
           if (onboardingBlock.code === "PROFILE_INCOMPLETE") {
+            const namedUser = await ensureUserHasName(user);
             const session = await createSession({
-              userId: user.id,
+              userId: namedUser.id,
               deviceId: deviceId || null,
               ip: req.ip,
               userAgent: req.headers["user-agent"],
-              roles: resolveSessionRoles(user.role),
-              rolesVersion: user.roles_version || 1,
+              roles: resolveSessionRoles(namedUser.role),
+              rolesVersion: namedUser.roles_version || 1,
             });
             onboardingBlock.data.accessToken = session.accessToken;
             onboardingBlock.data["expires-at"] = session.expiresAt;
-            onboardingBlock.data.user = { ...mapUserForResponse(user), role: user.role };
+            onboardingBlock.data.user = { ...mapUserForResponse(namedUser), role: namedUser.role };
           }
           return res.status(403).json({
             error: true,
@@ -1043,25 +1069,25 @@ async function login(req, res) {
       rolesVersion: user.roles_version || 1,
     });
 
-    const activeRole = user.role;
-    const setupRequired = !user.name;
-    const emailStatus = user.email_status || "pending";
+    const namedUser = await ensureUserHasName(user);
+    const activeRole = namedUser.role;
+    const emailStatus = namedUser.email_status || "pending";
 
     return res.json({
       error: false,
       message: "You have logged in successfully.",
       data: {
         email,
-        userId: user.user_no ?? user.id,
+        userId: namedUser.user_no ?? namedUser.id,
         accessToken: session.accessToken,
         "expires-at": session.expiresAt,
-        setupRequired,
+        setupRequired: false,
         accountStatus,
         emailStatus,
         role: activeRole,
         roles: sessionRoles,
         user: {
-          ...mapUserForResponse(user),
+          ...mapUserForResponse(namedUser),
           role: activeRole,
           // accountStatus,
           emailStatus,
@@ -1179,11 +1205,11 @@ async function oauthRegister(req, res) {
         WHERE id = $5
         RETURNING *
         `,
-        [name || user.name, avatarUrl || user.avatar_url, oauthProvider, oauthId, user.id]
+        [resolveUserName(name || user.name, email), avatarUrl || user.avatar_url, oauthProvider, oauthId, user.id]
       );
 
       const updatedResult = await client.query("SELECT * FROM users WHERE id = $1", [user.id]);
-      user = updatedResult.rows[0];
+      user = await ensureUserHasName(updatedResult.rows[0]);
     } else {
       // Create new user
       isNewUser = true;
@@ -1204,7 +1230,7 @@ async function oauthRegister(req, res) {
         VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, 'verified', NOW(), $8, $9)
         RETURNING *
         `,
-        [email, null, name || null, buyerCity, avatarUrl || null, initialRole, accountStatus, oauthProvider, oauthId]
+        [email, null, resolveUserName(name, email), buyerCity, avatarUrl || null, initialRole, accountStatus, oauthProvider, oauthId]
       );
 
       user = createResult.rows[0];
@@ -1295,6 +1321,8 @@ async function oauthRegister(req, res) {
       });
     }
 
+    user = await ensureUserHasName(user);
+
     // Create session for approved/active users
     const sessionRoles = resolveSessionRoles(user.role);
     const session = await createSession({
@@ -1307,7 +1335,6 @@ async function oauthRegister(req, res) {
     });
 
     const activeRole = user.role;
-    const setupRequired = !user.name;
 
     client.release();
 
@@ -1320,7 +1347,7 @@ async function oauthRegister(req, res) {
         accessToken: session.accessToken,
         roles: sessionRoles,
         "expires-at": session.expiresAt,
-        setupRequired,
+        setupRequired: false,
         accountStatus: user.account_status || "active",
         emailStatus: "verified",
         isNewUser,
