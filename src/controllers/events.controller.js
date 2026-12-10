@@ -1083,7 +1083,7 @@ async function getEventsList(req, res) {
       dateFrom,
       dateTo,
       search,
-      sort = "soonest",
+      sort = "recent",
       page = "1",
       pageSize = "20",
     } = req.query;
@@ -1097,19 +1097,22 @@ async function getEventsList(req, res) {
     const params = [];
     let paramCount = 1;
 
-    if (city) {
-      conditions.push(`e.city_display = $${paramCount++}`);
-      params.push(city);
+    if (city && String(city).trim()) {
+      // Case-insensitive city match ("Lahore" matches "lahore")
+      conditions.push(`LOWER(TRIM(e.city_display)) = LOWER(TRIM($${paramCount++}))`);
+      params.push(String(city).trim());
     }
 
-    if (dateFrom) {
-      conditions.push(`e.start_at >= $${paramCount++}`);
-      params.push(dateFrom);
-    }
-
-    if (dateTo) {
-      conditions.push(`e.end_at <= $${paramCount++}`);
-      params.push(dateTo);
+    // Inclusive filter on event start date.
+    // One bound alone = that calendar day only.
+    // Both bounds = start_at date between dateFrom and dateTo inclusive.
+    if (dateFrom || dateTo) {
+      const from = dateFrom || dateTo;
+      const to = dateTo || dateFrom;
+      conditions.push(`e.start_at::date >= $${paramCount++}::date`);
+      params.push(from);
+      conditions.push(`e.start_at::date <= $${paramCount++}::date`);
+      params.push(to);
     }
 
     if (categoryId) {
@@ -1137,18 +1140,29 @@ async function getEventsList(req, res) {
       }
     }
 
-    // Build sort clause
+    // Last ticket purchase first by default ("ticket bought now" rises to top).
+    // Fallback: newest event created.
+    const recentTicketJoin = `
+      LEFT JOIN LATERAL (
+        SELECT MAX(t.created_at) AS last_ticket_at
+        FROM tickets t
+        WHERE t.event_id = e.id
+      ) lt ON TRUE`;
+
     let orderBy = "";
     switch (sort) {
       case "newest":
-        orderBy = "e.created_at DESC";
+        orderBy = "e.created_at DESC, e.id DESC";
         break;
       case "popular":
-        orderBy = "e.tickets_sold DESC";
+        orderBy = "e.tickets_sold DESC, e.id DESC";
         break;
       case "soonest":
+        orderBy = "e.start_at ASC, e.id ASC";
+        break;
+      case "recent":
       default:
-        orderBy = "e.start_at ASC";
+        orderBy = "lt.last_ticket_at DESC NULLS LAST, e.created_at DESC, e.id DESC";
         break;
     }
 
@@ -1165,6 +1179,7 @@ async function getEventsList(req, res) {
     const total = parseInt(countResult.rows[0].total, 10);
 
     // Get events with pagination
+    // Include order-by columns in SELECT for PostgreSQL DISTINCT compatibility.
     const eventsQuery = `
       SELECT DISTINCT
         e.id,
@@ -1177,9 +1192,12 @@ async function getEventsList(req, res) {
         e.access_mode,
         e.category_id,
         e.tickets_sold,
-        e.cover_image_url as "coverImageUrl"
+        e.cover_image_url as "coverImageUrl",
+        e.created_at,
+        lt.last_ticket_at
       FROM events e
       ${tagJoin}
+      ${recentTicketJoin}
       ${whereClause}
       ORDER BY ${orderBy}
       LIMIT $${paramCount} OFFSET $${paramCount + 1}
