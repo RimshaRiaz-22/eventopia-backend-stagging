@@ -2,6 +2,7 @@ const pool = require("../db");
 const { revokeAllUserSessions } = require("../services/session.service");
 const { ok, fail } = require("../utils/standardResponse");
 const { approvePromoterApplication } = require("./admin.controller");
+const { resolveUserName } = require("../utils/userDisplayName");
 
 /**
  * King's Account Promoter module (King's Account / founder / admin).
@@ -66,7 +67,9 @@ const APPLICATION_COMMENT_SQL = `CASE WHEN pa.account_status = 'rejected' THEN p
         ORDER BY a.id DESC LIMIT 1) END`;
 
 const PROMOTER_SELECT = `
-  u.id, u.user_no, u.email, u.name, u.phone,
+  u.id, u.user_no, u.email,
+  COALESCE(NULLIF(TRIM(u.name), ''), split_part(u.email, '@', 1)) AS name,
+  u.phone,
   COALESCE(NULLIF(u.avatar_url, ''), pa.avatar_url) AS avatar_url,
   u.status, u.account_status, u.role,
   u.email_status, u.created_at, (u.password_hash IS NULL) AS invite_pending,
@@ -84,7 +87,7 @@ function mapPromoterRow(p) {
     id: p.id,
     userNo: p.user_no ?? null,
     email: p.email,
-    name: p.name,
+    name: resolveUserName(p.name, p.email),
     phone: p.phone,
     avatarUrl: p.avatar_url,
     territoryName: p.territory_name,

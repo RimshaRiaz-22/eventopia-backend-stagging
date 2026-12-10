@@ -1,6 +1,7 @@
 const pool = require("../db");
 const { validateAccessToken, SESSION_EXPIRED_CODE } = require("../services/session.service");
 const { fail } = require("../utils/standardResponse");
+const { resolveUserName } = require("../utils/userDisplayName");
 
 /**
  * Optional auth: attach req.user when a valid Bearer token is present.
@@ -44,7 +45,7 @@ async function optionalAuth(req, res, next) {
     req.user = {
       id: user.id,
       email: user.email,
-      name: user.name,
+      name: resolveUserName(user.name, user.email),
       city: user.city,
       avatar_url: user.avatar_url,
       status: user.status,
@@ -130,7 +131,7 @@ async function requireAuth(req, res, next) {
     req.user = {
       id: user.id,
       email: user.email,
-      name: user.name,
+      name: resolveUserName(user.name, user.email),
       city: user.city,
       avatar_url: user.avatar_url,
       status: user.status,
